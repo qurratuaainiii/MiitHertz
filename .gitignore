@@ -7,6 +7,7 @@ __pycache__/
 build/
 dist/
 *.spec
+.buildenv/
 
 # Test / sample output — never push anonymized data or audit logs
 *_anonymized/
