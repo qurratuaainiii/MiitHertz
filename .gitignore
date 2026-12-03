@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# PyInstaller build artifacts
+build/
+dist/
+*.spec
+
+# Test / sample output — never push anonymized data or audit logs
+*_anonymized/
+*_anonymized_*/
+anonymization_log*.csv
+*_log.csv
+*_log_*.csv
+
+# Sample data (contains dummy PHI — keep it local)
+dummy-layouts/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
