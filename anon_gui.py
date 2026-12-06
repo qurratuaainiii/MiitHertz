@@ -141,7 +141,7 @@ def open_in_os(path: Path) -> None:
 
 
 # ----------------------------------------------------------------------------
-# Worker threads (same logic as the Tkinter version — anon.py unchanged)
+# Worker threads (all logic calls into anon.py, unchanged)
 # ----------------------------------------------------------------------------
 class ScanWorker(QThread):
     done = Signal(object, int, int)      # rows, total files, skipped
