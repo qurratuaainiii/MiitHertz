@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-DeID by MiitHertz - desktop GUI (PySide6) for anon.py
+NullPulse by MiitHertz - desktop GUI (PySide6) for anon.py
 
 Keep this file in the same folder as anon.py. All anonymization logic lives in
 anon.py; this file only adds the window around it.
@@ -381,7 +381,7 @@ class StatCard(QFrame):
 class App(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("DeID by MiitHertz")
+        self.setWindowTitle("NullPulse by MiitHertz")
         self.resize(1100, 720)
         self.setMinimumSize(900, 600)
 
@@ -410,8 +410,10 @@ class App(QMainWindow):
         hl.setContentsMargins(20, 10, 20, 8)
         icon = QLabel("◈")
         icon.setStyleSheet(f"color: {PRIMARY}; font-size: 20pt;")
-        title = QLabel("DEID  ·  by MiitHertz")
-        title.setStyleSheet(f"color: {TEXT}; font-size: 15pt; font-weight: bold;")
+        title = QLabel("NULLPULSE")
+        title.setStyleSheet(f"color: {TEXT}; font-size: 18pt; font-weight: bold; letter-spacing: 2px;")
+        byline = QLabel("by MiitHertz")
+        byline.setStyleSheet(f"color: {ACCENT}; font-size: 9pt; font-weight: bold;")
         subtitle = QLabel("Anonymize MRI patient folders and keep an audit log — "
                           "your originals are never modified")
         subtitle.setStyleSheet(f"color: {MUTED}; font-size: 9pt;")
@@ -423,6 +425,7 @@ class App(QMainWindow):
         title_col = QVBoxLayout()
         title_col.setSpacing(0)
         title_col.addWidget(title)
+        title_col.addWidget(byline)
         title_col.addWidget(subtitle)
         hl.addWidget(icon)
         hl.addSpacing(10)
