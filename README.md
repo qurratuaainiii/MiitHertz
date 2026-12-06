@@ -1,4 +1,4 @@
-# DICOM Anonymizer
+# DeID by MiitHertz
 
 Desktop GUI tool (Tkinter) that anonymizes DICOM MRI patient cohorts.
 **Your original folders are never modified** — the tool copies the master

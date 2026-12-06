@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-DICOM Anonymizer - desktop GUI for anon.py
+DeID by MiitHertz - desktop GUI for anon.py
 
 Keep this file in the same folder as anon.py. All anonymization logic lives in
 anon.py; this file only adds the window around it.
@@ -162,7 +162,7 @@ def count_files(path: Path) -> int:
 class App(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
-        self.title("DICOM Anonymizer")
+        self.title("DeID by MiitHertz")
         self.configure(bg=BG)
         self.minsize(900, 600)
         self._center(1100, 720)
@@ -377,7 +377,7 @@ class App(tk.Tk):
         icon.create_polygon(10, 15, 15, 10, 20, 15, 15, 20, fill=TEXT, outline="")
         icon.pack(side="left")
         tk.Label(
-            top, text="DICOM ANONYMIZER", bg=BG_ALT, fg=TEXT,
+            top, text="DEID  ·  by MiitHertz", bg=BG_ALT, fg=TEXT,
             font=(fam, 15, "bold"),
         ).pack(side="left", padx=(12, 0))
         tk.Label(
