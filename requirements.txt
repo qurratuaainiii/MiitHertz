@@ -2,4 +2,4 @@ pydicom
 pandas
 tqdm
 colorama
-pyinstaller
+PySide6

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-DeID by MiitHertz - desktop GUI for anon.py
+DeID by MiitHertz - desktop GUI (PySide6) for anon.py
 
 Keep this file in the same folder as anon.py. All anonymization logic lives in
 anon.py; this file only adds the window around it.
@@ -8,8 +8,7 @@ anon.py; this file only adds the window around it.
 Workflow: the master folder is COPIED to an output folder first; anonymization
 runs on the copy only. The original folder is never written to.
 
-Requires: pydicom, pandas, tqdm, colorama (see requirements.txt). Tkinter ships
-with Python, nothing else to install.
+Requires: pydicom, pandas, tqdm, colorama, PySide6 (see requirements.txt).
 """
 
 from __future__ import annotations
@@ -17,7 +16,6 @@ from __future__ import annotations
 import contextlib
 import io
 import os
-import queue
 import shutil
 import subprocess
 import sys
@@ -26,26 +24,34 @@ import traceback
 from datetime import datetime
 from pathlib import Path
 
-# High-DPI awareness on Windows must be set before the Tk window is created.
-if sys.platform.startswith("win"):
-    try:
-        import ctypes
-
-        ctypes.windll.shcore.SetProcessDpiAwareness(1)
-    except Exception:
-        pass
-
 # A windowed .exe (no console) has no stdout/stderr; give anon.py somewhere to print.
 if sys.stdout is None:
     sys.stdout = io.StringIO()
 if sys.stderr is None:
     sys.stderr = io.StringIO()
 
-import tkinter as tk
-import tkinter.font as tkfont
-from tkinter import filedialog, messagebox, ttk
-
 import pandas as pd
+from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtGui import QColor, QFont, QPalette
+from PySide6.QtWidgets import (
+    QApplication,
+    QFrame,
+    QFileDialog,
+    QGridLayout,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QMainWindow,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import anon  # noqa: E402  (the unchanged logic module)
@@ -91,7 +97,7 @@ COLUMN_ORDER = [
 
 
 # ----------------------------------------------------------------------------
-# Small helpers
+# Helpers
 # ----------------------------------------------------------------------------
 class ProgressAdapter:
     """tqdm-like object handed to anon.process_patient."""
@@ -105,40 +111,6 @@ class ProgressAdapter:
     def set_postfix_str(self, s: str = "", refresh: bool = True) -> None:
         # anon.py puts ANSI colour codes in here; the GUI uses the ok flag instead.
         pass
-
-
-class Tooltip:
-    def __init__(self, widget: tk.Widget, text: str):
-        self.widget = widget
-        self.text = text
-        self.tip: tk.Toplevel | None = None
-        widget.bind("<Enter>", self._show, add="+")
-        widget.bind("<Leave>", self._hide, add="+")
-        widget.bind("<ButtonPress>", self._hide, add="+")
-
-    def _show(self, _event=None) -> None:
-        if self.tip or not self.text:
-            return
-        x = self.widget.winfo_rootx() + 12
-        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
-        self.tip = tk.Toplevel(self.widget)
-        self.tip.wm_overrideredirect(True)
-        self.tip.wm_geometry(f"+{x}+{y}")
-        tk.Label(
-            self.tip,
-            text=self.text,
-            bg="#111827",
-            fg="#e8eef7",
-            padx=9,
-            pady=5,
-            highlightthickness=1,
-            highlightbackground="#1e2a3d",
-        ).pack()
-
-    def _hide(self, _event=None) -> None:
-        if self.tip:
-            self.tip.destroy()
-            self.tip = None
 
 
 def folder_size_bytes(path: Path) -> int:
@@ -156,777 +128,42 @@ def count_files(path: Path) -> int:
     return sum(1 for p in path.rglob("*") if p.is_file())
 
 
-# ----------------------------------------------------------------------------
-# Main window
-# ----------------------------------------------------------------------------
-class App(tk.Tk):
-    def __init__(self) -> None:
-        super().__init__()
-        self.title("DeID by MiitHertz")
-        self.configure(bg=BG)
-        self.minsize(900, 600)
-        self._center(1100, 720)
-
-        self.q: queue.Queue = queue.Queue()
-        self.busy = False
-        self._auto_output = ""
-        self._row_index = {"scan": 0, "results": 0}
-
-        self.var_root = tk.StringVar()
-        self.var_output = tk.StringVar()
-        self.var_status = tk.StringVar(value="Ready")
-        self.var_path = tk.StringVar()
-        self.var_progress = tk.StringVar(value="Idle")
-
-        self._pick_fonts()
-        self._setup_style()
-        self._build()
-
-        self.protocol("WM_DELETE_WINDOW", self._on_close)
-        self.after(100, self._poll)
-        self._log("info", "Ready. Choose a master folder to begin. "
-                          "The original folder is never modified — anonymization "
-                          "runs on a copy.")
-
-    # ------------------------------------------------------------------ setup
-    def _center(self, w: int, h: int) -> None:
-        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-        w, h = min(w, sw - 60), min(h, sh - 100)
-        self.geometry(f"{w}x{h}+{(sw - w) // 2}+{max((sh - h) // 2 - 20, 0)}")
-
-    def _pick_fonts(self) -> None:
-        fams = set(tkfont.families())
-        default = tkfont.nametofont("TkDefaultFont").actual("family")
-        self.fam = next(
-            (f for f in ("Segoe UI", "Helvetica Neue", "Arial") if f in fams), default
-        )
-        self.mono = next(
-            (f for f in ("Consolas", "Menlo", "DejaVu Sans Mono") if f in fams),
-            "Courier",
-        )
-
-    def _setup_style(self) -> None:
-        fam = self.fam
-        s = ttk.Style(self)
-        s.theme_use("clam")
-
-        s.configure(".", font=(fam, 10), background=BG, foreground=TEXT)
-        s.configure("TFrame", background=BG)
-        s.configure("TLabel", background=BG, foreground=TEXT)
-        s.configure(
-            "TEntry",
-            padding=5,
-            fieldbackground=FIELD,
-            background=FIELD,
-            foreground=TEXT,
-            insertcolor=TEXT,
-            bordercolor=BORDER,
-            lightcolor=BORDER,
-            darkcolor=BORDER,
-        )
-        s.map("TEntry", bordercolor=[("focus", ACCENT)], lightcolor=[("focus", ACCENT)])
-
-        base = dict(
-            padding=(14, 7),
-            font=(fam, 10, "bold"),
-            borderwidth=1,
-            focusthickness=0,
-            relief="flat",
-        )
-        s.configure(
-            "Primary.TButton",
-            background=PRIMARY,
-            foreground="white",
-            bordercolor=PRIMARY,
-            **base,
-        )
-        s.map(
-            "Primary.TButton",
-            background=[
-                ("disabled", "#17304f"),
-                ("pressed", "#1d4ed8"),
-                ("active", PRIMARY_HOVER),
-            ],
-            foreground=[("disabled", "#4a6a8f")],
-            bordercolor=[("disabled", "#17304f")],
-        )
-        s.configure(
-            "Outline.TButton",
-            background=CARD,
-            foreground=ACCENT,
-            bordercolor=ACCENT_DEEP,
-            **base,
-        )
-        s.map(
-            "Outline.TButton",
-            background=[("disabled", CARD), ("active", ACCENT_HOVER)],
-            foreground=[("disabled", FAINT)],
-            bordercolor=[("disabled", BORDER), ("active", ACCENT)],
-        )
-        small = dict(base, padding=(12, 5))
-        s.configure(
-            "Small.TButton",
-            background=CARD,
-            foreground=ACCENT,
-            bordercolor=ACCENT_DEEP,
-            **small,
-        )
-        s.map(
-            "Small.TButton",
-            background=[("disabled", CARD), ("active", ACCENT_HOVER)],
-            foreground=[("disabled", FAINT)],
-            bordercolor=[("disabled", BORDER), ("active", ACCENT)],
-        )
-        s.configure(
-            "Link.TButton",
-            background=BG,
-            foreground=MUTED,
-            bordercolor=BG,
-            **dict(base, padding=(10, 6)),
-        )
-        s.map(
-            "Link.TButton",
-            background=[("active", CARD)],
-            foreground=[("active", TEXT), ("disabled", FAINT)],
-        )
-
-        s.configure(
-            "Accent.Horizontal.TProgressbar",
-            troughcolor=FIELD,
-            background=ACCENT,
-            bordercolor=BG,
-            lightcolor=ACCENT,
-            darkcolor=ACCENT,
-            thickness=8,
-        )
-
-        s.configure(
-            "Treeview",
-            rowheight=26,
-            background=BG_ALT,
-            fieldbackground=BG_ALT,
-            foreground=TEXT,
-            borderwidth=0,
-            font=(fam, 10),
-        )
-        s.configure(
-            "Treeview.Heading",
-            font=(fam, 9, "bold"),
-            background=BG_ALT,
-            foreground=MUTED,
-            padding=(8, 4),
-            relief="flat",
-        )
-        s.map("Treeview.Heading", background=[("active", BG_ALT)])
-        s.map("Treeview", background=[("selected", SEL)],
-              foreground=[("selected", TEXT)])
-
-        # Tk 8.6.9 ignores row tag colours unless the default map is filtered.
-        def fixed_map(option: str):
-            return [
-                e
-                for e in s.map("Treeview", query_opt=option)
-                if e[:2] != ("!disabled", "!selected")
-            ]
-
-        s.map(
-            "Treeview",
-            foreground=fixed_map("foreground"),
-            background=fixed_map("background"),
-        )
-
-        # Flat notebook: dark tabs, cyan text when selected, no box borders.
-        s.configure("TNotebook", background=BG, borderwidth=0,
-                    tabmargins=(0, 4, 0, 0), tabposition="nw")
-        s.configure(
-            "TNotebook.Tab",
-            padding=(16, 5),
-            font=(fam, 10, "bold"),
-            background=BG,
-            foreground=MUTED,
-            borderwidth=0,
-            highlightthickness=0,
-            focuscolor=BG,
-        )
-        s.map(
-            "TNotebook.Tab",
-            background=[("selected", BG), ("active", BG)],
-            foreground=[("selected", ACCENT), ("active", TEXT)],
-            bordercolor=[("selected", BG), ("active", BG)],
-            lightcolor=[("selected", BG)],
-            darkcolor=[("selected", BG)],
-        )
-
-        s.configure("Vertical.TScrollbar", background=CARD, troughcolor=BG_ALT,
-                    bordercolor=BG_ALT, arrowcolor=FAINT)
-        s.configure("Horizontal.TScrollbar", background=CARD, troughcolor=BG_ALT,
-                    bordercolor=BG_ALT, arrowcolor=FAINT)
-
-    # ------------------------------------------------------------------ build
-    def _build(self) -> None:
-        fam = self.fam
-
-        # Header (dark strip). Badge on the same row as the title, right-aligned.
-        header = tk.Frame(self, bg=BG_ALT)
-        header.pack(fill="x")
-
-        top = tk.Frame(header, bg=BG_ALT)
-        top.pack(fill="x", padx=20, pady=(10, 0))
-        icon = tk.Canvas(top, width=30, height=30, bg=BG_ALT, highlightthickness=0)
-        icon.create_oval(3, 3, 27, 27, fill=PRIMARY, outline=PRIMARY_HOVER, width=2)
-        icon.create_polygon(10, 15, 15, 10, 20, 15, 15, 20, fill=TEXT, outline="")
-        icon.pack(side="left")
-        tk.Label(
-            top, text="DEID  ·  by MiitHertz", bg=BG_ALT, fg=TEXT,
-            font=(fam, 15, "bold"),
-        ).pack(side="left", padx=(12, 0))
-        tk.Label(
-            top, text="LOCAL · OFFLINE", bg=BG_ALT, fg=ACCENT,
-            font=(fam, 9, "bold"), padx=12, pady=4,
-            highlightthickness=1,
-            highlightbackground=ACCENT_DEEP,
-            highlightcolor=ACCENT_DEEP,
-        ).pack(side="right")
-        tk.Label(
-            header,
-            text="Anonymize MRI patient folders and keep an audit log — "
-                 "your originals are never modified",
-            bg=BG_ALT, fg=MUTED, font=(fam, 9),
-        ).pack(anchor="w", padx=(62, 20), pady=(0, 8))
-
-        # Status bar (packed before the body so it stays at the bottom)
-        bar = tk.Frame(self, bg=BG_ALT)
-        bar.pack(side="bottom", fill="x")
-        self.status_dot = tk.Canvas(bar, width=9, height=9, bg=BG_ALT,
-                                    highlightthickness=0)
-        self._dot = self.status_dot.create_oval(1, 1, 8, 8, fill=FAINT, outline="")
-        self.status_dot.pack(side="left", padx=(20, 0), pady=4)
-        tk.Label(
-            bar, textvariable=self.var_status, bg=BG_ALT, fg=MUTED,
-            font=(fam, 9, "bold"),
-        ).pack(side="left", padx=(7, 0), pady=4)
-        tk.Label(
-            bar, textvariable=self.var_path, bg=BG_ALT, fg=FAINT,
-            font=(self.mono, 9),
-        ).pack(side="right", padx=20, pady=4)
-
-        body = ttk.Frame(self, padding=(18, 10, 18, 6))
-        body.pack(fill="both", expand=True)
-
-        # Card 1: folders
-        card = tk.Frame(
-            body, bg=CARD, highlightthickness=1, highlightbackground=BORDER
-        )
-        card.pack(fill="x")
-        inner = tk.Frame(card, bg=CARD)
-        inner.pack(fill="x", padx=14, pady=8)
-        inner.columnconfigure(1, weight=1)
-        tk.Label(
-            inner, text="01 · SELECT FOLDERS", bg=CARD, fg=ACCENT,
-            font=(fam, 9, "bold"),
-        ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 6))
-
-        tk.Label(inner, text="Master root folder", bg=CARD, fg=MUTED,
-                 font=(fam, 9)).grid(row=1, column=0, sticky="w", padx=(0, 12),
-                                     pady=2)
-        self.ent_root = ttk.Entry(inner, textvariable=self.var_root,
-                                  font=(self.mono, 9))
-        self.ent_root.grid(row=1, column=1, sticky="ew", pady=2)
-        self.btn_browse = ttk.Button(
-            inner, text="Browse…", style="Small.TButton", command=self._browse
-        )
-        self.btn_browse.grid(row=1, column=2, padx=(10, 0), pady=2)
-
-        tk.Label(inner, text="Output folder", bg=CARD, fg=MUTED,
-                 font=(fam, 9)).grid(row=2, column=0, sticky="w", padx=(0, 12),
-                                     pady=2)
-        self.ent_output = ttk.Entry(inner, textvariable=self.var_output,
-                                    font=(self.mono, 9))
-        self.ent_output.grid(row=2, column=1, sticky="ew", pady=2)
-        self.btn_browse_out = ttk.Button(
-            inner, text="Browse…", style="Small.TButton",
-            command=self._browse_output,
-        )
-        self.btn_browse_out.grid(row=2, column=2, padx=(10, 0), pady=2)
-
-        tk.Label(
-            inner,
-            text="The CSV audit log is saved inside the output folder as "
-                 "anonymization_log.csv.",
-            bg=CARD, fg=MUTED, font=(fam, 8, "italic"),
-        ).grid(row=3, column=1, sticky="w", pady=(0, 2))
-
-        # Actions row
-        actions = ttk.Frame(body)
-        actions.pack(fill="x", pady=(10, 0))
-        self.btn_scan = ttk.Button(
-            actions, text="02  Scan / Preview", style="Outline.TButton",
-            command=self._on_scan,
-        )
-        self.btn_scan.pack(side="left")
-        self.btn_anon = ttk.Button(
-            actions, text="03  Anonymize", style="Primary.TButton",
-            command=self._on_anonymize,
-        )
-        self.btn_anon.pack(side="left", padx=(10, 0))
-
-        self.btn_open_csv = ttk.Button(
-            actions, text="Open CSV", style="Link.TButton", command=self._open_csv
-        )
-        self.btn_open_csv.pack(side="right")
-        self.btn_open_folder = ttk.Button(
-            actions, text="Open folder", style="Link.TButton",
-            command=self._open_folder,
-        )
-        self.btn_open_folder.pack(side="right", padx=(0, 8))
-
-        Tooltip(self.btn_scan, "Read-only preview of the master folder. Nothing is changed.")
-        Tooltip(self.btn_anon, "Copies the master folder to the output folder, then "
-                               "anonymizes the copy.")
-        Tooltip(self.btn_open_csv, "Open the CSV audit log.")
-        Tooltip(self.btn_open_folder, "Open the anonymized output folder.")
-
-        # Stat cards
-        stats = tk.Frame(body, bg=BG)
-        stats.pack(fill="x", pady=(10, 0))
-        self.st_patients = self._stat(stats, 0, "PATIENTS", ACCENT)
-        self.st_files = self._stat(stats, 1, "DICOM FILES", PURPLE)
-        self.st_ok = self._stat(stats, 2, "SUCCESSFUL", OK)
-        self.st_fail = self._stat(stats, 3, "FAILED", ERR)
-
-        # Progress
-        prog = ttk.Frame(body)
-        prog.pack(fill="x", pady=(8, 4))
-        prog.columnconfigure(0, weight=1)
-        self.progress = ttk.Progressbar(
-            prog, style="Accent.Horizontal.TProgressbar", mode="determinate",
-            maximum=100,
-        )
-        self.progress.grid(row=0, column=0, sticky="ew")
-        ttk.Label(prog, textvariable=self.var_progress, foreground=MUTED,
-                  font=(fam, 9)).grid(row=0, column=1, padx=(12, 0))
-
-        # Tabs
-        self.nb = ttk.Notebook(body)
-        self.nb.pack(fill="both", expand=True, pady=(6, 0))
-
-        wrap, self.tree_scan, self.empty_scan = self._make_tree(
-            self.nb,
-            [
-                ("folder", "FOLDER", 230, "w", True),
-                ("subject", "SUBJECT ID", 130, "w", False),
-                ("layout", "LAYOUT", 110, "w", False),
-                ("sets", "IMAGING SETS", 290, "w", True),
-                ("count", "DICOM FILES", 100, "e", False),
-            ],
-            "Choose a folder and click Scan to preview patients",
-        )
-        self.nb.add(wrap, text="  Scan / Preview  ")
-
-        wrap, self.tree_res, self.empty_res = self._make_tree(
-            self.nb,
-            [
-                ("folder", "FOLDER", 220, "w", True),
-                ("subject", "SUBJECT ID", 120, "w", False),
-                ("files", "FILES", 80, "e", False),
-                ("status", "STATUS", 130, "w", False),
-                ("error", "ERROR", 360, "w", True),
-            ],
-            "Results appear here after you click Anonymize",
-        )
-        self.nb.add(wrap, text="  Anonymize results  ")
-        self.tree_res.tag_configure("ok_even", background=ROW_EVEN, foreground=OK)
-        self.tree_res.tag_configure("ok_odd", background=ROW_ODD, foreground=OK)
-        self.tree_res.tag_configure("fail", background="#2a1215", foreground=ERR)
-
-        logf = tk.Frame(self.nb, bg=BG)
-        self.nb.add(logf, text="  Log  ")
-        tools = tk.Frame(logf, bg=BG)
-        tools.pack(fill="x", pady=(4, 2))
-        ttk.Button(
-            tools, text="Clear log", style="Small.TButton", command=self._clear_log
-        ).pack(side="right")
-        ttk.Button(
-            tools, text="Copy log", style="Small.TButton", command=self._copy_log
-        ).pack(side="right", padx=(0, 8))
-        txtwrap = tk.Frame(logf, bg=BG)
-        txtwrap.pack(fill="both", expand=True, pady=(0, 6))
-        self.txt = tk.Text(
-            txtwrap, wrap="word", font=(self.mono, 9), bg=BG_ALT, fg=TEXT,
-            relief="flat", padx=10, pady=6, state="disabled",
-            insertbackground=TEXT, selectbackground=SEL,
-            highlightthickness=1, highlightbackground=BORDER,
-        )
-        ys = ttk.Scrollbar(txtwrap, orient="vertical", command=self.txt.yview)
-        self.txt.configure(yscrollcommand=ys.set)
-        self.txt.pack(side="left", fill="both", expand=True)
-        ys.pack(side="right", fill="y")
-        self.txt.tag_configure("ts", foreground=FAINT)
-        self.txt.tag_configure("info", foreground=TEXT)
-        self.txt.tag_configure("ok", foreground=OK)
-        self.txt.tag_configure("err", foreground=ERR)
-        self.txt.tag_configure("warn", foreground=WARN)
-
-        self._lockable = [
-            self.ent_root, self.ent_output,
-            self.btn_browse, self.btn_browse_out,
-            self.btn_scan, self.btn_anon,
-        ]
-
-    def _stat(self, parent: tk.Frame, col: int, caption: str, color: str) -> tk.Label:
-        f = tk.Frame(parent, bg=CARD, highlightthickness=1,
-                     highlightbackground=BORDER)
-        f.grid(row=0, column=col, sticky="ew", padx=(0 if col == 0 else 8, 0))
-        parent.columnconfigure(col, weight=1, uniform="stat")
-        edge = tk.Frame(f, bg=color, height=2)
-        edge.pack(fill="x", side="top")
-        value = tk.Label(
-            f, text="–", bg=CARD, fg=color, font=(self.fam, 17, "bold")
-        )
-        value.pack(anchor="w", padx=12, pady=(5, 0))
-        tk.Label(f, text=caption, bg=CARD, fg=MUTED,
-                 font=(self.fam, 8, "bold")).pack(anchor="w", padx=12, pady=(0, 5))
-        return value
-
-    def _make_tree(self, parent, cols, empty_text):
-        wrap = tk.Frame(parent, bg=BG_ALT, highlightthickness=1,
-                        highlightbackground=BORDER)
-        tree = ttk.Treeview(
-            wrap, columns=[c[0] for c in cols], show="headings", selectmode="browse"
-        )
-        for key, head, width, anchor, stretch in cols:
-            tree.heading(key, text=head, anchor=anchor)
-            tree.column(key, width=width, minwidth=60, anchor=anchor, stretch=stretch)
-        ys = ttk.Scrollbar(wrap, orient="vertical", command=tree.yview)
-        tree.configure(yscrollcommand=ys.set)
-        tree.grid(row=0, column=0, sticky="nsew")
-        ys.grid(row=0, column=1, sticky="ns")
-        wrap.rowconfigure(0, weight=1)
-        wrap.columnconfigure(0, weight=1)
-        tree.tag_configure("even", background=ROW_EVEN)
-        tree.tag_configure("odd", background=ROW_ODD)
-        empty = tk.Label(
-            tree, text=empty_text, bg=BG_ALT, fg=FAINT, font=(self.fam, 11)
-        )
-        empty.place(relx=0.5, rely=0.5, anchor="center")
-        return wrap, tree, empty
-
-    # --------------------------------------------------------------- utilities
-    def _log(self, level: str, text: str) -> None:
-        ts = datetime.now().strftime("%H:%M:%S")
-        self.txt.config(state="normal")
-        self.txt.insert("end", f"[{ts}] ", "ts")
-        self.txt.insert("end", text + "\n", level)
-        self.txt.see("end")
-        self.txt.config(state="disabled")
-
-    def _clear_log(self) -> None:
-        self.txt.config(state="normal")
-        self.txt.delete("1.0", "end")
-        self.txt.config(state="disabled")
-
-    def _copy_log(self) -> None:
-        self.clipboard_clear()
-        self.clipboard_append(self.txt.get("1.0", "end"))
-        self.var_status.set("Log copied to clipboard")
-
-    def _set_dot(self, colour: str) -> None:
-        self.status_dot.itemconfigure(self._dot, fill=colour)
-
-    def _set_busy(self, busy: bool, status: str | None = None) -> None:
-        self.busy = busy
-        state = "disabled" if busy else "normal"
-        for w in self._lockable:
-            w.config(state=state)
-        self.var_status.set(status or ("Working…" if busy else "Ready"))
-        self._set_dot(ACCENT if busy else (OK if status and (
-            "complete" in status or "Done" in status) else FAINT))
-
-    def _clear_tree(self, tree: ttk.Treeview, key: str, empty: tk.Label) -> None:
-        tree.delete(*tree.get_children())
-        self._row_index[key] = 0
-        empty.place(relx=0.5, rely=0.5, anchor="center")
-
-    def _add_row(self, tree, key, empty, values, tag=None) -> None:
-        empty.place_forget()
-        i = self._row_index[key]
-        self._row_index[key] = i + 1
-        tree.insert("", "end", values=values,
-                    tags=(tag or ("odd" if i % 2 else "even"),))
-        tree.yview_moveto(1)
-
-    def _default_output(self, root: Path) -> str:
-        candidate = root.with_name(root.name + "_anonymized")
-        if candidate.exists():
-            candidate = root.with_name(
-                f"{root.name}_anonymized_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-            )
-        return str(candidate)
-
-    def _default_csv(self, output: Path) -> str:
-        # Inside the output folder so users can find it with the anonymized data.
-        return str(output / "anonymization_log.csv")
-
-    def _get_root(self) -> Path | None:
-        text = self.var_root.get().strip()
-        if not text:
-            messagebox.showwarning("No folder", "Please choose the master root folder first.")
-            return None
-        root = Path(text)
-        if not root.is_dir():
-            messagebox.showerror("Folder not found", f"This folder does not exist:\n\n{root}")
-            return None
-        return root.resolve()
-
-    def _warn_wrong_level(self, root: Path) -> bool:
-        """True if the user was warned about a patient-level folder and cancelled."""
-        if anon.SUBJECT_ID_RE.search(root.name):
-            go_on = messagebox.askyesno(
-                "Check the selected folder",
-                f'"{root.name}" looks like a single patient folder, not the master '
-                "root folder.\n\nChoose its parent folder instead.\n\n"
-                "Continue anyway?",
-                icon="warning",
-                default="no",
-            )
-            if not go_on:
-                self._log("warn", f"Cancelled: {root.name} looks like a patient folder.")
-                return True
-            self._log("warn", f"Continuing anyway: {root.name} looks like a patient folder.")
-        return False
-
-    def _get_output(self, root: Path) -> Path | None:
-        text = self.var_output.get().strip()
-        if not text:
-            text = self._default_output(root)
-            self.var_output.set(text)
-            self._auto_output = text
-        out = Path(text).resolve()
-
-        if out == root:
-            messagebox.showerror(
-                "Invalid output folder",
-                "The output folder must be different from the master folder.",
-            )
-            return None
-        if out == root.parent:
-            messagebox.showerror(
-                "Invalid output folder",
-                "The output folder must not be the parent of the master folder.",
-            )
-            return None
-        if root in out.parents:
-            messagebox.showerror(
-                "Invalid output folder",
-                "The output folder is inside the master folder.\n\nChoose a "
-                "location outside it, so the copy is not mixed with the originals.",
-            )
-            return None
-        if out.parent == root.parent and out.name == root.name:
-            messagebox.showerror(
-                "Invalid output folder",
-                "The output folder is the same as the master folder.",
-            )
-            return None
-        if out.exists() and any(out.iterdir()):
-            messagebox.showerror(
-                "Output folder not empty",
-                f"The output folder already exists and is not empty:\n\n{out}\n\n"
-                "Pick a new name (or delete the old copy) so the two are not mixed.",
-            )
-            return None
-        return out
-
-    def _get_csv(self, output: Path) -> Path:
-        return Path(self._default_csv(output)).resolve()
-
-    def _resolve_csv_conflict(self, csv_path: Path) -> Path | None:
-        """3-way dialog if the CSV exists. Yes=new timestamped file, No=overwrite,
-        Cancel=None (abort)."""
-        if not csv_path.is_file():
-            return csv_path
-        answer = messagebox.askyesnocancel(
-            "CSV already exists",
-            f"This audit log already exists:\n\n{csv_path}\n\n"
-            "Yes = save as a new file with a timestamp\n"
-            "No = overwrite it\nCancel = abort",
-            icon="warning",
-            default="yes",
-        )
-        if answer is None:
-            return None
-        if answer:
-            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            csv_path = csv_path.with_name(f"{csv_path.stem}_{stamp}{csv_path.suffix}")
-        return csv_path
-
-    def _check_disk_space(self, root: Path, out: Path) -> str | None:
-        """Returns an error message, or None if there is enough room."""
-        size = folder_size_bytes(root)
-        try:
-            free = shutil.disk_usage(out.anchor).free
-        except Exception as exc:
-            return f"Could not check free disk space on the output drive:\n{exc}"
-        headroom = 512 * 1024 * 1024  # 512 MB margin for filesystem overhead
-        if size + headroom > free:
-            return (
-                "Not enough disk space on the output drive.\n\n"
-                f"Needed:  {size / 1e9:.2f} GB (+0.5 GB margin)\n"
-                f"Free:    {free / 1e9:.2f} GB\n\n"
-                "Free up space or pick another output drive."
-            )
-        return None
-
-    def _reset_progress(self, text: str = "Idle") -> None:
-        self.progress.stop()
-        self.progress.config(mode="determinate", value=0)
-        self.var_progress.set(text)
-
-    # -------------------------------------------------------------- file pickers
-    def _browse(self) -> None:
-        d = filedialog.askdirectory(
-            title="Select master root folder",
-            initialdir=self.var_root.get() or str(Path.home()),
-        )
-        if not d:
-            return
-        d = os.path.normpath(d)
-        self.var_root.set(d)
-        self.var_path.set(d)
-        if not self.var_output.get().strip() or self.var_output.get() == self._auto_output:
-            self._auto_output = self._default_output(Path(d))
-            self.var_output.set(self._auto_output)
-        self._log("info", f"Selected folder: {d}")
-
-    def _browse_output(self) -> None:
-        d = filedialog.askdirectory(
-            title="Select output folder (will be created if needed)",
-            initialdir=self.var_output.get() or self.var_root.get() or str(Path.home()),
-        )
-        if not d:
-            return
-        d = os.path.normpath(d)
-        self.var_output.set(d)
-
-    def _open_path(self, path: Path) -> None:
-        try:
-            if sys.platform.startswith("win"):
-                os.startfile(str(path))  # type: ignore[attr-defined]
-            elif sys.platform == "darwin":
-                subprocess.Popen(["open", str(path)])
-            else:
-                subprocess.Popen(["xdg-open", str(path)])
-        except Exception as exc:
-            messagebox.showerror("Could not open", f"{path}\n\n{exc}")
-
-    def _open_folder(self) -> None:
-        text = self.var_output.get().strip()
-        if text and Path(text).is_dir():
-            self._open_path(Path(text))
+def open_in_os(path: Path) -> None:
+    try:
+        if sys.platform.startswith("win"):
+            os.startfile(str(path))  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(path)])
         else:
-            messagebox.showinfo(
-                "No output yet", "The output folder does not exist yet. Run Anonymize first."
-            )
+            subprocess.Popen(["xdg-open", str(path)])
+    except Exception as exc:
+        QMessageBox.critical(None, "Could not open", f"{path}\n\n{exc}")
 
-    def _open_csv(self) -> None:
-        out_text = self.var_output.get().strip()
-        if out_text:
-            csv_candidate = Path(self._default_csv(Path(out_text)))
-            if csv_candidate.is_file():
-                self._open_path(csv_candidate)
-                return
-        messagebox.showinfo("No CSV yet", "The CSV log does not exist yet. Run Anonymize first.")
 
-    # ------------------------------------------------------------------ actions
-    def _on_scan(self) -> None:
-        root = self._get_root()
-        if not root:
-            return
-        if self._warn_wrong_level(root):
-            return
-        self._clear_tree(self.tree_scan, "scan", self.empty_scan)
-        for lbl in (self.st_patients, self.st_files, self.st_ok, self.st_fail):
-            lbl.config(text="–")
-        self.nb.select(0)
-        self.var_path.set(str(root))
-        self._log("info", f"Scanning {root}")
-        self._set_busy(True, "Scanning…")
-        self._set_dot(ACCENT)
-        self.progress.config(mode="indeterminate")
-        self.progress.start(12)
-        self.var_progress.set("Scanning…")
-        threading.Thread(target=self._scan_worker, args=(root,), daemon=True).start()
+# ----------------------------------------------------------------------------
+# Worker threads (same logic as the Tkinter version — anon.py unchanged)
+# ----------------------------------------------------------------------------
+class ScanWorker(QThread):
+    done = Signal(object, int, int)      # rows, total files, skipped
+    failed = Signal(str, str)            # title, traceback
+    log = Signal(str, str)               # level, text
 
-    def _on_anonymize(self) -> None:
-        root = self._get_root()
-        if not root:
-            return
-        if self._warn_wrong_level(root):
-            return
-        out = self._get_output(root)
-        if not out:
-            return
-        csv_path = self._get_csv(out)
-        if not csv_path:
-            return
-        csv_path = self._resolve_csv_conflict(csv_path)
-        if csv_path is None:
-            self._log("warn", "Anonymization cancelled before copying (CSV conflict).")
-            return
-        space_error = self._check_disk_space(root, out)
-        if space_error:
-            messagebox.showerror("Not enough disk space", space_error)
-            self._log("err", space_error.replace("\n\n", " "))
-            return
+    def __init__(self, root: Path, parent=None):
+        super().__init__(parent)
+        self.root = root
 
-        ok = messagebox.askyesno(
-            "Confirm anonymization",
-            "Your original folder will NOT be modified.\n\n"
-            f"Anonymized copies will be written to:\n{out}\n\n"
-            "The CSV audit log (with the original patient identifiers) will be "
-            f"saved to:\n{csv_path}\n\nContinue?",
-            icon="info",
-            default="no",
-        )
-        if not ok:
-            return
-
-        self._clear_tree(self.tree_res, "results", self.empty_res)
-        self.st_ok.config(text="0")
-        self.st_fail.config(text="0")
-        self.nb.select(1)
-        self.var_path.set(str(out))
-        self._log("info", f"Anonymizing copy of {root}")
-        self._log("info", f"Output folder: {out}")
-        self._log("info", f"CSV audit log: {csv_path}")
-        self._set_busy(True, "Copying files…")
-        self._set_dot(ACCENT)
-        self.progress.config(mode="determinate", value=0)
-        self.var_progress.set("Preparing copy…")
-        threading.Thread(
-            target=self._anonymize_worker, args=(root, out, csv_path), daemon=True
-        ).start()
-
-    def _on_close(self) -> None:
-        if self.busy and not messagebox.askyesno(
-            "Job running", "A job is still running. Quit anyway?", icon="warning", default="no"
-        ):
-            return
-        self.destroy()
-
-    # ------------------------------------------------------------ worker threads
-    def _scan_worker(self, root: Path) -> None:
+    def run(self) -> None:
         try:
             skipped = [
-                p for p in root.iterdir()
+                p for p in self.root.iterdir()
                 if p.is_dir() and not p.name.startswith(".")
                 and anon.looks_like_anonym_id_folder(p.name)
             ]
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
-                folders = anon.discover_patient_folders(root)
+                folders = anon.discover_patient_folders(self.root)
             for line in buf.getvalue().splitlines():
-                self.q.put(("log", "warn", line))
+                self.log.emit("warn", line)
 
             rows, total = [], 0
             for pf in folders:
@@ -953,227 +190,945 @@ class App(tk.Tk):
                     len(files),
                 ))
                 total += len(files)
-            self.q.put(("scan_done", rows, total, len(skipped)))
+            self.done.emit(rows, total, len(skipped))
         except Exception:
-            self.q.put(("error", "Scan failed", traceback.format_exc()))
+            self.failed.emit("Scan failed", traceback.format_exc())
 
-    def _copy_worker(self, src: Path, dst: Path, total_files: int) -> tuple[bool, str]:
-        """Copy src -> dst with progress. Returns (ok, error_text)."""
+
+class AnonymizeWorker(QThread):
+    phase = Signal(str, int)                 # label, total units (0 = unknown)
+    copy_progress = Signal(int, int)         # copied, total
+    progress = Signal(int, int, int, int, str)  # done, total, patient index, n_patients, name
+    log = Signal(str, str)                   # level, text
+    result = Signal(str, str, int, bool, str)  # folder, subject, files, ok, err
+    finished_ok = Signal(int, int, int, int, str)  # ok, fail, patients, rows, csv
+    failed = Signal(str, str)                # title, traceback
+    box = Signal(str, str, str)              # level, title, text
+
+    def __init__(self, root: Path, out: Path, csv_path: Path, parent=None):
+        super().__init__(parent)
+        self.root = root
+        self.out = out
+        self.csv_path = csv_path
+
+    def _copy_worker(self, total_files: int) -> tuple[bool, str]:
         copied = 0
         try:
-            dst.mkdir(parents=True, exist_ok=True)
-            for item in src.rglob("*"):
+            self.out.mkdir(parents=True, exist_ok=True)
+            for item in self.root.rglob("*"):
                 if item.is_dir():
                     continue
-                rel = item.relative_to(src)
-                target = dst / rel
+                rel = item.relative_to(self.root)
+                target = self.out / rel
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(item, target)
                 copied += 1
                 if copied % 20 == 0 or copied == total_files:
-                    self.q.put(("copy_progress", copied, total_files))
+                    self.copy_progress.emit(copied, total_files)
             return True, ""
         except Exception:
             return False, traceback.format_exc()
 
-    def _anonymize_worker(self, root: Path, out: Path, csv_path: Path) -> None:
+    def run(self) -> None:
         try:
-            total_files = count_files(root)
-            self.q.put(("phase", "Copying files…", total_files))
-            ok, err = self._copy_worker(root, out, total_files)
+            total_files = count_files(self.root)
+            self.phase.emit("Copying files…", total_files)
+            ok, err = self._copy_worker(total_files)
             if not ok:
                 # remove the partial copy; the original is untouched
-                try:
-                    shutil.rmtree(out, ignore_errors=True)
-                except Exception:
-                    pass
-                self.q.put(("error", "Copying failed (nothing was modified)",
-                            err + "\n\nThe partial output folder was deleted."))
+                shutil.rmtree(self.out, ignore_errors=True)
+                self.failed.emit(
+                    "Copying failed (nothing was modified)",
+                    err + "\n\nThe partial output folder was deleted.",
+                )
                 return
-            self.q.put(("log", "ok",
-                        f"Copied {total_files} file(s) to {out}."))
+            self.log.emit("ok", f"Copied {total_files} file(s) to {self.out}.")
 
             # Anonymize the COPY only — master_root is now the output folder.
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
-                folders = anon.discover_patient_folders(out)
+                folders = anon.discover_patient_folders(self.out)
             for line in buf.getvalue().splitlines():
-                self.q.put(("log", "warn", line))
+                self.log.emit("warn", line)
             if not folders:
-                self.q.put(("log", "warn", "No patient folders found in the copy."))
-                self.q.put(("box", "warning", "No patients",
-                            f"No patient folders found under:\n\n{out}"))
-                self.q.put(("finished",))
+                self.log.emit("warn", "No patient folders found in the copy.")
+                self.box.emit("warning", "No patients",
+                              f"No patient folders found under:\n\n{self.out}")
+                self.phase.emit("Idle", 0)
                 return
 
             total = sum(len(anon.collect_dicom_files(f)) for f in folders)
             n_pat = len(folders)
-            self.q.put(("log", "info",
-                        f"Patients found: {n_pat}, DICOM files: {total}. "
-                        "Tag overwrite ID: subject_id from patient folder."))
-            self.q.put(("phase", f"Anonymizing… ({total} DICOM files)", total))
+            self.log.emit("info",
+                          f"Patients found: {n_pat}, DICOM files: {total}. "
+                          "Tag overwrite ID: subject_id from patient folder.")
+            self.phase.emit(f"Anonymizing… ({total} DICOM files)", total)
 
             all_rows: list[dict] = []
             results: list[tuple[str, bool, str | None]] = []
             state = {"done": 0}
 
             for idx, pf in enumerate(folders):
-                def bump(n: int = 1, idx=idx, name=pf.name) -> None:
-                    state["done"] += n
-                    self.q.put(("progress", state["done"], total, idx, n_pat, name))
-
-                self.q.put(("progress", state["done"], total, idx, n_pat, pf.name))
+                name = pf.name
+                self.progress.emit(state["done"], total, idx, n_pat, name)
+                adapter = ProgressAdapter(
+                    lambda n=1: self._bump(state, total, idx, n_pat, name, n)
+                )
                 try:
-                    rows, ok_flag, err = anon.process_patient(out, pf, ProgressAdapter(bump))
+                    rows, ok_flag, err = anon.process_patient(
+                        self.out, pf, adapter
+                    )
                 except Exception as exc:  # keep going with the next patient
                     rows, ok_flag, err = [], False, str(exc)
-                    self.q.put(("log", "err", traceback.format_exc()))
+                    self.log.emit("err", traceback.format_exc())
                 all_rows.extend(rows)
-                results.append((pf.name, ok_flag, err))
-                self.q.put((
-                    "result", pf.name, anon.subject_id_from_folder(pf.name),
-                    len(rows), ok_flag, err or "",
-                ))
+                results.append((name, ok_flag, err))
+                self.result.emit(name, anon.subject_id_from_folder(name),
+                                 len(rows), ok_flag, err or "")
 
             # CSV: same columns as anon.main(), minus anonym_id.
             df = pd.DataFrame(all_rows)
             existing = [c for c in COLUMN_ORDER if c in df.columns]
             extra = [c for c in df.columns if c not in existing and c != "anonym_id"]
             df = df[existing + extra]
-            saved_to = csv_path
+            saved_to = self.csv_path
             try:
-                df.to_csv(csv_path, index=False)
+                df.to_csv(self.csv_path, index=False)
             except Exception as exc:
-                saved_to = Path.home() / f"{out.name}_log_backup.csv"
+                saved_to = Path.home() / f"{self.out.name}_log_backup.csv"
                 df.to_csv(saved_to, index=False)
-                self.q.put(("log", "err",
-                            f"Could not write {csv_path}: {exc}\n"
-                            f"Saved a fallback copy to {saved_to} instead."))
+                self.log.emit("err",
+                              f"Could not write {self.csv_path}: {exc}\n"
+                              f"Saved a fallback copy to {saved_to} instead.")
 
             successful = sum(1 for _, ok_flag, _ in results if ok_flag)
             failed = len(results) - successful
-            self.q.put(("done_anon", successful, failed, len(results), len(df),
-                        str(saved_to)))
+            self.finished_ok.emit(successful, failed, len(results), len(df),
+                                  str(saved_to))
         except Exception:
-            self.q.put(("error", "Anonymization failed", traceback.format_exc()))
+            self.failed.emit("Anonymization failed", traceback.format_exc())
 
-    # ------------------------------------------------------------ queue handling
-    def _poll(self) -> None:
-        try:
-            while True:
-                msg = self.q.get_nowait()
-                try:
-                    self._handle(msg)
-                except Exception:
-                    self._log("err", traceback.format_exc())
-        except queue.Empty:
-            pass
-        self.after(100, self._poll)
+    @staticmethod
+    def _bump(state: dict, total: int, idx: int, n_pat: int, name: str, n: int = 1) -> None:
+        state["done"] += n
+        # progress is delivered through a dedicated signal via a shim worker
+        PROGRESS_BRIDGE.emit_progress(state["done"], total, idx, n_pat, name)
 
-    def _handle(self, msg: tuple) -> None:
-        kind = msg[0]
 
-        if kind == "log":
-            self._log(msg[1], msg[2])
+class _ProgressBridge:
+    """process_patient calls the adapter from inside the worker thread; this
+    bridge forwards those calls onto the worker's signal safely."""
 
-        elif kind == "phase":
-            self.var_progress.set(msg[1])
-            if msg[2]:
-                self.progress.config(maximum=msg[2], value=0)
+    def __init__(self) -> None:
+        self._worker: AnonymizeWorker | None = None
 
-        elif kind == "copy_progress":
-            _, copied, total = msg
-            if total:
-                self.progress.config(value=int(copied * 100 / total))
-            self.var_progress.set(f"Copying files… {copied}/{total}")
+    def attach(self, worker: AnonymizeWorker) -> None:
+        self._worker = worker
 
-        elif kind == "progress":
-            _, done, total, idx, n_pat, name = msg
-            pct = int(done * 100 / total) if total else 100
-            self.progress.config(value=pct)
-            self.var_progress.set(f"{pct}%  ·  {name}  ({idx + 1}/{n_pat})")
+    def emit_progress(self, done: int, total: int, idx: int, n_pat: int, name: str) -> None:
+        if self._worker is not None:
+            self._worker.progress.emit(done, total, idx, n_pat, name)
 
-        elif kind == "scan_done":
-            _, rows, total, skipped = msg
-            self._reset_progress("Idle")
-            for r in rows:
-                self._add_row(self.tree_scan, "scan", self.empty_scan, r)
-            self.st_patients.config(text=str(len(rows)))
-            self.st_files.config(text=str(total))
-            self._log("ok", f"Scan complete: {len(rows)} patient folder(s), {total} DICOM file(s).")
-            if skipped:
-                self._log("warn", f"{skipped} hashed root folder(s) skipped.")
-            self._set_busy(False, f"Scan complete · {len(rows)} patient(s), {total} file(s)"
-                           + (f" · {skipped} hashed folder(s) skipped" if skipped else ""))
+
+PROGRESS_BRIDGE = _ProgressBridge()
+
+
+# ----------------------------------------------------------------------------
+# Styled building blocks
+# ----------------------------------------------------------------------------
+def make_button(text: str, kind: str = "outline", tip: str = "") -> QPushButton:
+    btn = QPushButton(text)
+    btn.setProperty("kind", kind)
+    btn.setCursor(Qt.PointingHandCursor)
+    if tip:
+        btn.setToolTip(tip)
+    return btn
+
+
+class StatCard(QFrame):
+    def __init__(self, caption: str, colour: str):
+        super().__init__()
+        self.setObjectName("statCard")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 6, 12, 6)
+        lay.setSpacing(0)
+        self.value = QLabel("–")
+        self.value.setObjectName("statValue")
+        self.value.setStyleSheet(f"color: {colour};")
+        self.value.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        cap = QLabel(caption)
+        cap.setStyleSheet(f"color: {MUTED}; font-size: 8pt; font-weight: bold;")
+        lay.addWidget(self.value)
+        lay.addWidget(cap)
+        self.setStyleSheet(
+            """
+            #statCard {
+                background: #121b2b;
+                border: 1px solid #1e2a3d;
+                border-top: 3px solid %s;
+                border-radius: 4px;
+            }
+            """ % colour
+        )
+
+    def set(self, text: str) -> None:
+        self.value.setText(text)
+
+
+# ----------------------------------------------------------------------------
+# Main window
+# ----------------------------------------------------------------------------
+class App(QMainWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle("DeID by MiitHertz")
+        self.resize(1100, 720)
+        self.setMinimumSize(900, 600)
+
+        self.busy = False
+        self._auto_output = ""
+        self.scan_worker: ScanWorker | None = None
+        self.anon_worker: AnonymizeWorker | None = None
+
+        self._build_ui()
+        self._log("info", "Ready. Choose a master folder to begin. "
+                          "The original folder is never modified — anonymization "
+                          "runs on a copy.")
+
+    # ------------------------------------------------------------------ UI
+    def _build_ui(self) -> None:
+        central = QWidget()
+        self.setCentralWidget(central)
+        root_lay = QVBoxLayout(central)
+        root_lay.setContentsMargins(0, 0, 0, 0)
+        root_lay.setSpacing(0)
+
+        # ---------- header ----------
+        header = QFrame()
+        header.setObjectName("header")
+        hl = QHBoxLayout(header)
+        hl.setContentsMargins(20, 10, 20, 8)
+        icon = QLabel("◈")
+        icon.setStyleSheet(f"color: {PRIMARY}; font-size: 20pt;")
+        title = QLabel("DEID  ·  by MiitHertz")
+        title.setStyleSheet(f"color: {TEXT}; font-size: 15pt; font-weight: bold;")
+        subtitle = QLabel("Anonymize MRI patient folders and keep an audit log — "
+                          "your originals are never modified")
+        subtitle.setStyleSheet(f"color: {MUTED}; font-size: 9pt;")
+        badge = QLabel("LOCAL · OFFLINE")
+        badge.setStyleSheet(
+            f"color: {ACCENT}; border: 1px solid {ACCENT_DEEP}; "
+            "border-radius: 4px; padding: 3px 10px; font-size: 9pt; font-weight: bold;"
+        )
+        title_col = QVBoxLayout()
+        title_col.setSpacing(0)
+        title_col.addWidget(title)
+        title_col.addWidget(subtitle)
+        hl.addWidget(icon)
+        hl.addSpacing(10)
+        hl.addLayout(title_col)
+        hl.addStretch()
+        hl.addWidget(badge, alignment=Qt.AlignVCenter)
+        root_lay.addWidget(header)
+
+        # ---------- body ----------
+        body = QWidget()
+        body_lay = QVBoxLayout(body)
+        body_lay.setContentsMargins(18, 10, 18, 6)
+        body_lay.setSpacing(10)
+        root_lay.addWidget(body, 1)
+
+        # folders card
+        card = QFrame()
+        card.setObjectName("card")
+        cl = QGridLayout(card)
+        cl.setContentsMargins(14, 8, 14, 8)
+        cl.setHorizontalSpacing(10)
+        cl.setVerticalSpacing(4)
+        section = QLabel("01 · SELECT FOLDERS")
+        section.setStyleSheet(f"color: {ACCENT}; font-size: 9pt; font-weight: bold;")
+        cl.addWidget(section, 0, 0, 1, 2)
+
+        lbl1 = QLabel("Master root folder")
+        self.ent_root = QLabel("")
+        self.ent_root.setObjectName("pathField")
+        btn_browse = make_button("Browse…", "small", "Pick the master folder")
+        btn_browse.clicked.connect(self._browse)
+        self.btn_browse = btn_browse
+        cl.addWidget(lbl1, 1, 0)
+        cl.addWidget(self.ent_root, 1, 1)
+        cl.addWidget(btn_browse, 1, 2)
+
+        lbl2 = QLabel("Output folder")
+        self.ent_output = QLabel("")
+        self.ent_output.setObjectName("pathField")
+        btn_browse_out = make_button("Browse…", "small",
+                                     "Where the anonymized copy goes")
+        btn_browse_out.clicked.connect(self._browse_output)
+        self.btn_browse_out = btn_browse_out
+        cl.addWidget(lbl2, 2, 0)
+        cl.addWidget(self.ent_output, 2, 1)
+        cl.addWidget(btn_browse_out, 2, 2)
+
+        note = QLabel("The CSV audit log is saved inside the output folder as "
+                      "anonymization_log.csv.")
+        note.setStyleSheet(f"color: {MUTED}; font-size: 8pt; font-style: italic;")
+        cl.addWidget(note, 3, 1, Qt.AlignLeft)
+        cl.setColumnStretch(1, 1)
+
+        # keep a QLineEdit-like editable state: use QLabel + browse only,
+        # values tracked in plain strings
+        self._root_text = ""
+        self._output_text = ""
+
+        body_lay.addWidget(card)
+
+        # actions
+        actions = QHBoxLayout()
+        self.btn_scan = make_button("02  Scan / Preview", "outline",
+                                    "Read-only preview. Nothing is changed.")
+        self.btn_scan.clicked.connect(self._on_scan)
+        self.btn_anon = make_button("03  Anonymize", "primary",
+                                    "Copies the master folder to the output "
+                                    "folder, then anonymizes the copy.")
+        self.btn_anon.clicked.connect(self._on_anonymize)
+        self.btn_open_folder = make_button("Open folder", "link",
+                                           "Open the anonymized output folder.")
+        self.btn_open_folder.clicked.connect(self._open_folder)
+        self.btn_open_csv = make_button("Open CSV", "link",
+                                        "Open the CSV audit log.")
+        self.btn_open_csv.clicked.connect(self._open_csv)
+        actions.addWidget(self.btn_scan)
+        actions.addWidget(self.btn_anon)
+        actions.addSpacing(10)
+        actions.addStretch()
+        actions.addWidget(self.btn_open_folder)
+        actions.addWidget(self.btn_open_csv)
+        body_lay.addLayout(actions)
+
+        # stats
+        stats = QHBoxLayout()
+        stats.setSpacing(8)
+        self.st_patients = StatCard("PATIENTS", ACCENT)
+        self.st_files = StatCard("DICOM FILES", PURPLE)
+        self.st_ok = StatCard("SUCCESSFUL", OK)
+        self.st_fail = StatCard("FAILED", ERR)
+        for w in (self.st_patients, self.st_files, self.st_ok, self.st_fail):
+            stats.addWidget(w, 1)
+        body_lay.addLayout(stats)
+
+        # progress
+        prog = QHBoxLayout()
+        self.progress = QProgressBar()
+        self.progress.setTextVisible(False)
+        self.progress.setFixedHeight(8)
+        self.var_progress = QLabel("Idle")
+        self.var_progress.setStyleSheet(f"color: {MUTED}; font-size: 9pt;")
+        prog.addWidget(self.progress, 1)
+        prog.addWidget(self.var_progress)
+        body_lay.addLayout(prog)
+
+        # tabs
+        self.nb = QTabWidget()
+        self.nb.setDocumentMode(True)
+
+        # --- Scan / Preview tab ---
+        self.tree_scan = self._make_table(
+            ["FOLDER", "SUBJECT ID", "LAYOUT", "IMAGING SETS", "DICOM FILES"],
+            [230, 130, 110, 290, 100],
+            [True, False, False, True, False],
+            ["left", "left", "left", "left", "right"],
+            "Choose a folder and click Scan to preview patients",
+        )
+        self.nb.addTab(self.tree_scan, "  Scan / Preview  ")
+
+        # --- Results tab ---
+        self.tree_res = self._make_table(
+            ["FOLDER", "SUBJECT ID", "FILES", "STATUS", "ERROR"],
+            [220, 120, 80, 130, 360],
+            [True, False, False, False, True],
+            ["left", "left", "right", "left", "left"],
+            "Results appear here after you click Anonymize",
+        )
+        self.nb.addTab(self.tree_res, "  Anonymize results  ")
+
+        # --- Log tab ---
+        logw = QWidget()
+        ll = QVBoxLayout(logw)
+        ll.setContentsMargins(4, 6, 4, 6)
+        tools = QHBoxLayout()
+        tools.addStretch()
+        btn_copy = make_button("Copy log", "small")
+        btn_copy.clicked.connect(self._copy_log)
+        btn_clear = make_button("Clear log", "small")
+        btn_clear.clicked.connect(self._clear_log)
+        tools.addWidget(btn_copy)
+        tools.addWidget(btn_clear)
+        ll.addLayout(tools)
+        self.txt = QTextEdit()
+        self.txt.setReadOnly(True)
+        self.txt.setFont(QFont("Consolas", 9))
+        self.txt.setStyleSheet(
+            f"background: {BG_ALT}; color: {TEXT}; border: 1px solid {BORDER};"
+            f"selection-background-color: {SEL}; padding: 6px;"
+        )
+        self.txt.setPlaceholderText("Log output appears here…")
+        ll.addWidget(self.txt, 1)
+        self.nb.addTab(logw, "  Log  ")
+
+        body_lay.addWidget(self.nb, 1)
+
+        # ---------- status bar ----------
+        sb = QFrame()
+        sb.setObjectName("statusbar")
+        sl = QHBoxLayout(sb)
+        sl.setContentsMargins(20, 5, 20, 5)
+        self.status_dot = QLabel("●")
+        self.status_dot.setStyleSheet(f"color: {FAINT}; font-size: 9pt;")
+        self.var_status = QLabel("Ready")
+        self.var_status.setStyleSheet(f"color: {MUTED}; font-size: 9pt; font-weight: bold;")
+        self.var_path = QLabel("")
+        self.var_path.setStyleSheet(f"color: {FAINT}; font-size: 9pt; font-family: Consolas;")
+        sl.addWidget(self.status_dot)
+        sl.addWidget(self.var_status)
+        sl.addStretch()
+        sl.addWidget(self.var_path)
+        root_lay.addWidget(sb)
+
+        self._lockable = [self.btn_browse, self.btn_browse_out,
+                          self.btn_scan, self.btn_anon]
+
+    def _make_table(self, headers, widths, stretches, aligns, empty_text):
+        t = QTableWidget(0, len(headers))
+        t.setHorizontalHeaderLabels(headers)
+        t.verticalHeader().setVisible(False)
+        t.setEditTriggers(QTableWidget.NoEditTriggers)
+        t.setSelectionBehavior(QTableWidget.SelectRows)
+        t.setShowGrid(False)
+        t.setAlternatingRowColors(True)
+        t.setStyleSheet(
+            f"""
+            QTableWidget {{
+                background: {BG_ALT};
+                alternate-background-color: {ROW_ODD};
+                color: {TEXT};
+                border: 1px solid {BORDER};
+                gridline-color: {BORDER};
+                font-size: 10pt;
+            }}
+            QTableWidget::item {{ padding: 4px 8px; }}
+            QTableWidget::item:selected {{ background: {SEL}; color: {TEXT}; }}
+            QHeaderView::section {{
+                background: {BG_ALT};
+                color: {MUTED};
+                font-weight: bold;
+                font-size: 9pt;
+                padding: 5px 8px;
+                border: none;
+                border-bottom: 1px solid {BORDER};
+            }}
+            """
+        )
+        for i, (w, st) in enumerate(zip(widths, stretches)):
+            t.setColumnWidth(i, w)
+            header = t.horizontalHeader()
+            header.setSectionResizeMode(
+                i, QHeaderView.Stretch if st else QHeaderView.Interactive
+            )
+        # empty-state overlay label
+        t._empty = QLabel(empty_text)
+        t._empty.setStyleSheet(f"background: transparent; color: {FAINT}; font-size: 11pt;")
+        t._empty.setAlignment(Qt.AlignCenter)
+        t._empty.setAttribute(Qt.WA_TransparentForMouseEvents)
+        return t
+
+    def _set_empty(self, t: QTableWidget, empty: bool) -> None:
+        if empty:
+            t._empty.setGeometry(t.viewport().rect())
+            t._empty.setParent(t.viewport())
+            t._empty.show()
+        else:
+            t._empty.hide()
+
+    def _add_row(self, t: QTableWidget, values, colour: str | None = None) -> None:
+        r = t.rowCount()
+        t.insertRow(r)
+        for c, v in enumerate(values):
+            item = QTableWidgetItem(str(v))
+            if c == 4 and t is self.tree_scan:   # DICOM FILES column
+                item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            if c == 2 and t is self.tree_res:    # FILES column
+                item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            if colour:
+                item.setForeground(QColor(colour))
+            item.setBackground(QColor(ROW_EVEN if r % 2 == 0 else ROW_ODD))
+            t.setItem(r, c, item)
+        t._empty.hide()
+        t.scrollToBottom()
+
+    # --------------------------------------------------------------- helpers
+    def _log(self, level: str, text: str) -> None:
+        ts = datetime.now().strftime("%H:%M:%S")
+        colour = {"info": TEXT, "ok": OK, "err": ERR, "warn": WARN}.get(level, TEXT)
+        self.txt.append(f'<span style="color:{FAINT}">[{ts}]</span> '
+                        f'<span style="color:{colour}">{text}</span>')
+        self.txt.verticalScrollBar().setValue(self.txt.verticalScrollBar().maximum())
+
+    def _clear_log(self) -> None:
+        self.txt.clear()
+
+    def _copy_log(self) -> None:
+        QApplication.clipboard().setText(self.txt.toPlainText())
+        self.var_status.setText("Log copied to clipboard")
+
+    def _set_dot(self, colour: str) -> None:
+        self.status_dot.setStyleSheet(f"color: {colour}; font-size: 9pt;")
+
+    def _set_busy(self, busy: bool, status: str | None = None) -> None:
+        self.busy = busy
+        for w in self._lockable:
+            w.setEnabled(not busy)
+        self.var_status.setText(status or ("Working…" if busy else "Ready"))
+        if busy:
+            self._set_dot(ACCENT)
+        elif status and ("complete" in status or "Done" in status):
             self._set_dot(OK)
-            if not rows:
-                messagebox.showwarning(
-                    "No patients", "No patient folders were found in this folder."
-                )
+        else:
+            self._set_dot(FAINT)
 
-        elif kind == "result":
-            _, folder, subject, files, ok, err = msg
-            if ok:
-                tag = "ok_odd" if self._row_index["results"] % 2 else "ok_even"
-                status = "✔ Successful"
-            else:
-                tag = "fail"
-                status = "✖ Fail"
-            self._add_row(self.tree_res, "results", self.empty_res,
-                          (folder, subject, files, status, err), tag)
-            self._log("ok" if ok else "err",
-                      f"{folder} → {subject}: {status}" + (f" — {err}" if err else ""))
-            done_ok = sum(
-                1 for i in self.tree_res.get_children()
-                if str(self.tree_res.item(i, "values")[3]).startswith("✔")
+    def _reset_progress(self, text: str = "Idle") -> None:
+        self.progress.setRange(0, 1)
+        self.progress.setValue(0)
+        self.var_progress.setText(text)
+
+    def _default_output(self, root: Path) -> str:
+        candidate = root.with_name(root.name + "_anonymized")
+        if candidate.exists():
+            candidate = root.with_name(
+                f"{root.name}_anonymized_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
             )
-            total_rows = len(self.tree_res.get_children())
-            self.st_ok.config(text=str(done_ok))
-            self.st_fail.config(text=str(total_rows - done_ok))
+        return str(candidate)
 
-        elif kind == "done_anon":
-            _, successful, failed, n, total_rows, csv_path = msg
-            self.progress.config(value=100)
-            self.var_progress.set("100%  ·  done")
-            self.st_patients.config(text=str(n))
-            self.st_files.config(text=str(total_rows))
-            self.st_ok.config(text=str(successful))
-            self.st_fail.config(text=str(failed))
-            summary = f"Summary: {successful} Successful, {failed} Fail (of {n} patients)"
-            self._log("ok" if not failed else "warn", summary)
-            self._log("info", f"Total DICOM rows: {total_rows}")
-            self._log("info", f"Audit log saved to: {csv_path}")
-            self._set_busy(False, "Done · " + summary.replace("Summary: ", ""))
-            self._set_dot(OK if not failed else ERR)
-            messagebox.showinfo(
-                "Anonymization finished",
-                f"{summary}\n\nTotal DICOM rows: {total_rows}\n\nAudit log:\n{csv_path}",
+    def _default_csv(self, output: Path) -> str:
+        # Inside the output folder so users can find it with the anonymized data.
+        return str(output / "anonymization_log.csv")
+
+    def _display_paths(self) -> None:
+        self.ent_root.setText(self._root_text)
+        self.ent_output.setText(self._output_text)
+
+    def _get_root(self) -> Path | None:
+        text = self._root_text.strip()
+        if not text:
+            QMessageBox.warning(self, "No folder",
+                                "Please choose the master root folder first.")
+            return None
+        root = Path(text)
+        if not root.is_dir():
+            QMessageBox.critical(self, "Folder not found",
+                                 f"This folder does not exist:\n\n{root}")
+            return None
+        return root.resolve()
+
+    def _warn_wrong_level(self, root: Path) -> bool:
+        """True if the user was warned about a patient-level folder and cancelled."""
+        if anon.SUBJECT_ID_RE.search(root.name):
+            btn = QMessageBox.question(
+                self, "Check the selected folder",
+                f'"{root.name}" looks like a single patient folder, not the master '
+                "root folder.\n\nChoose its parent folder instead.\n\n"
+                "Continue anyway?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
             )
+            if btn != QMessageBox.Yes:
+                self._log("warn", f"Cancelled: {root.name} looks like a patient folder.")
+                return True
+            self._log("warn", f"Continuing anyway: {root.name} looks like a patient folder.")
+        return False
 
-        elif kind == "box":
-            _, level, title, text = msg
-            {"warning": messagebox.showwarning, "error": messagebox.showerror}.get(
-                level, messagebox.showinfo
-            )(title, text)
+    def _get_output(self, root: Path) -> Path | None:
+        text = self._output_text.strip()
+        if not text:
+            text = self._default_output(root)
+            self._output_text = text
+            self._display_paths()
+        out = Path(text).resolve()
 
-        elif kind == "finished":
-            self._reset_progress("Idle")
-            self._set_busy(False)
+        if out == root or root in out.parents or out in root.parents \
+                or out == root.parent or (out.parent == root.parent and out.name == root.name):
+            QMessageBox.critical(
+                self, "Invalid output folder",
+                "The output folder must be a different folder, outside the "
+                "master folder.\n\nChoose a location outside it, so the copy is "
+                "not mixed with the originals.",
+            )
+            return None
+        if out.exists() and any(out.iterdir()):
+            QMessageBox.critical(
+                self, "Output folder not empty",
+                f"The output folder already exists and is not empty:\n\n{out}\n\n"
+                "Pick a new name (or delete the old copy) so the two are not mixed.",
+            )
+            return None
+        return out
 
-        elif kind == "error":
-            _, title, tb = msg
-            self._log("err", f"{title}\n{tb}")
-            self._reset_progress("Idle")
-            self._set_busy(False, title)
-            self._set_dot(ERR)
-            self.nb.select(2)
-            messagebox.showerror(title, tb.strip().splitlines()[-1] + "\n\nSee the Log tab for details.")
+    def _get_csv(self, output: Path) -> Path:
+        return Path(self._default_csv(output)).resolve()
+
+    def _resolve_csv_conflict(self, csv_path: Path) -> Path | None:
+        """3-way dialog if the CSV exists. Yes=new timestamped file, No=overwrite,
+        Cancel=None (abort)."""
+        if not csv_path.is_file():
+            return csv_path
+        box = QMessageBox(self)
+        box.setWindowTitle("CSV already exists")
+        box.setIcon(QMessageBox.Warning)
+        box.setText(f"This audit log already exists:\n\n{csv_path}\n\n"
+                    "Yes = save as a new file with a timestamp\n"
+                    "No = overwrite it\nCancel = abort")
+        yes = box.addButton("Save as new", QMessageBox.YesRole)
+        over = box.addButton("Overwrite", QMessageBox.NoRole)
+        box.addButton("Cancel", QMessageBox.RejectRole)
+        box.setDefaultButton(yes)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is over:
+            return csv_path
+        if clicked is yes:
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            return csv_path.with_name(f"{csv_path.stem}_{stamp}{csv_path.suffix}")
+        return None
+
+    def _check_disk_space(self, root: Path, out: Path) -> str | None:
+        """Returns an error message, or None if there is enough room."""
+        size = folder_size_bytes(root)
+        try:
+            free = shutil.disk_usage(out.anchor).free
+        except Exception as exc:
+            return f"Could not check free disk space on the output drive:\n{exc}"
+        headroom = 512 * 1024 * 1024  # 512 MB margin for filesystem overhead
+        if size + headroom > free:
+            return (
+                "Not enough disk space on the output drive.\n\n"
+                f"Needed:  {size / 1e9:.2f} GB (+0.5 GB margin)\n"
+                f"Free:    {free / 1e9:.2f} GB\n\n"
+                "Free up space or pick another output drive."
+            )
+        return None
+
+    # --------------------------------------------------------- file pickers
+    def _browse(self) -> None:
+        d = QFileDialog.getExistingDirectory(
+            self, "Select master root folder",
+            self._root_text or str(Path.home()),
+        )
+        if not d:
+            return
+        d = os.path.normpath(d)
+        self._root_text = d
+        if not self._output_text.strip() or self._output_text == self._auto_output:
+            self._auto_output = self._default_output(Path(d))
+            self._output_text = self._auto_output
+        self._display_paths()
+        self.var_path.setText(d)
+        self._log("info", f"Selected folder: {d}")
+
+    def _browse_output(self) -> None:
+        d = QFileDialog.getExistingDirectory(
+            self, "Select output folder (will be created if needed)",
+            self._output_text or self._root_text or str(Path.home()),
+        )
+        if not d:
+            return
+        self._output_text = os.path.normpath(d)
+        self._display_paths()
+
+    def _open_folder(self) -> None:
+        text = self._output_text.strip()
+        if text and Path(text).is_dir():
+            open_in_os(Path(text))
+        else:
+            QMessageBox.information(
+                self, "No output yet",
+                "The output folder does not exist yet. Run Anonymize first.")
+
+    def _open_csv(self) -> None:
+        out_text = self._output_text.strip()
+        if out_text:
+            csv_candidate = Path(self._default_csv(Path(out_text)))
+            if csv_candidate.is_file():
+                open_in_os(csv_candidate)
+                return
+        QMessageBox.information(
+            self, "No CSV yet", "The CSV log does not exist yet. Run Anonymize first.")
+
+    # -------------------------------------------------------------- actions
+    def _on_scan(self) -> None:
+        root = self._get_root()
+        if not root:
+            return
+        if self._warn_wrong_level(root):
+            return
+        self.tree_scan.setRowCount(0)
+        self._set_empty(self.tree_scan, True)
+        for card in (self.st_patients, self.st_files, self.st_ok, self.st_fail):
+            card.set("–")
+        self.nb.setCurrentIndex(0)
+        self.var_path.setText(str(root))
+        self._log("info", f"Scanning {root}")
+        self._set_busy(True, "Scanning…")
+        self.progress.setRange(0, 0)   # indeterminate
+        self.var_progress.setText("Scanning…")
+        self.scan_worker = ScanWorker(root)
+        self.scan_worker.done.connect(self._on_scan_done)
+        self.scan_worker.failed.connect(self._on_failed)
+        self.scan_worker.log.connect(self._log)
+        self.scan_worker.finished.connect(lambda: None)
+        self.scan_worker.start()
+
+    def _on_scan_done(self, rows, total, skipped) -> None:
+        self._reset_progress("Idle")
+        for r in rows:
+            self._add_row(self.tree_scan, r)
+        self.st_patients.set(str(len(rows)))
+        self.st_files.set(str(total))
+        self._log("ok", f"Scan complete: {len(rows)} patient folder(s), {total} DICOM file(s).")
+        if skipped:
+            self._log("warn", f"{skipped} hashed root folder(s) skipped.")
+        self._set_busy(False, f"Scan complete · {len(rows)} patient(s), {total} file(s)"
+                       + (f" · {skipped} hashed folder(s) skipped" if skipped else ""))
+        self._set_dot(OK)
+        if not rows:
+            self._set_empty(self.tree_scan, True)
+            QMessageBox.warning(self, "No patients",
+                                "No patient folders were found in this folder.")
+
+    def _on_anonymize(self) -> None:
+        root = self._get_root()
+        if not root:
+            return
+        if self._warn_wrong_level(root):
+            return
+        out = self._get_output(root)
+        if not out:
+            return
+        csv_path = self._get_csv(out)
+        csv_path = self._resolve_csv_conflict(csv_path)
+        if csv_path is None:
+            self._log("warn", "Anonymization cancelled before copying (CSV conflict).")
+            return
+        space_error = self._check_disk_space(root, out)
+        if space_error:
+            QMessageBox.critical(self, "Not enough disk space", space_error)
+            self._log("err", space_error.replace("\n\n", " "))
+            return
+
+        btn = QMessageBox.question(
+            self, "Confirm anonymization",
+            "Your original folder will NOT be modified.\n\n"
+            f"Anonymized copies will be written to:\n{out}\n\n"
+            "The CSV audit log (with the original patient identifiers) will be "
+            f"saved to:\n{csv_path}\n\nContinue?",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if btn != QMessageBox.Yes:
+            return
+
+        self.tree_res.setRowCount(0)
+        self._set_empty(self.tree_res, True)
+        self.st_ok.set("0")
+        self.st_fail.set("0")
+        self.nb.setCurrentIndex(1)
+        self.var_path.setText(str(out))
+        self._log("info", f"Anonymizing copy of {root}")
+        self._log("info", f"Output folder: {out}")
+        self._log("info", f"CSV audit log: {csv_path}")
+        self._set_busy(True, "Copying files…")
+        self._set_dot(ACCENT)
+        self.progress.setRange(0, 1)
+        self.progress.setValue(0)
+        self.var_progress.setText("Preparing copy…")
+
+        self.anon_worker = AnonymizeWorker(root, out, csv_path)
+        PROGRESS_BRIDGE.attach(self.anon_worker)
+        self.anon_worker.phase.connect(self._on_phase)
+        self.anon_worker.copy_progress.connect(self._on_copy_progress)
+        self.anon_worker.progress.connect(self._on_progress)
+        self.anon_worker.log.connect(self._log)
+        self.anon_worker.result.connect(self._on_result)
+        self.anon_worker.finished_ok.connect(self._on_done)
+        self.anon_worker.failed.connect(self._on_failed)
+        self.anon_worker.box.connect(
+            lambda lvl, title, text: (
+                QMessageBox.warning(self, title, text) if lvl == "warning"
+                else QMessageBox.critical(self, title, text)
+            )
+        )
+        self.anon_worker.start()
+
+    # ------------------------------------------------------- worker callbacks
+    def _on_phase(self, label: str, total: int) -> None:
+        self.var_progress.setText(label)
+        if total:
+            self.progress.setRange(0, total)
+            self.progress.setValue(0)
+
+    def _on_copy_progress(self, copied: int, total: int) -> None:
+        if total:
+            self.progress.setRange(0, total)
+            self.progress.setValue(copied)
+        self.var_progress.setText(f"Copying files… {copied}/{total}")
+
+    def _on_progress(self, done: int, total: int, idx: int, n_pat: int, name: str) -> None:
+        pct = int(done * 100 / total) if total else 100
+        self.progress.setRange(0, total or 1)
+        self.progress.setValue(done)
+        self.var_progress.setText(f"{pct}%  ·  {name}  ({idx + 1}/{n_pat})")
+
+    def _on_result(self, folder: str, subject: str, files: int, ok: bool, err: str) -> None:
+        status = "✔ Successful" if ok else "✖ Fail"
+        self._add_row(self.tree_res, (folder, subject, files, status, err),
+                      colour=OK if ok else ERR)
+        self._log("ok" if ok else "err",
+                  f"{folder} → {subject}: {status}" + (f" — {err}" if err else ""))
+        ok_count = sum(
+            1 for r in range(self.tree_res.rowCount())
+            if self.tree_res.item(r, 3).text().startswith("✔")
+        )
+        total_rows = self.tree_res.rowCount()
+        self.st_ok.set(str(ok_count))
+        self.st_fail.set(str(total_rows - ok_count))
+
+    def _on_done(self, successful: int, failed: int, n: int, total_rows: int,
+                 csv_path: str) -> None:
+        self.progress.setRange(0, 1)
+        self.progress.setValue(1)
+        self.var_progress.setText("100%  ·  done")
+        self.st_patients.set(str(n))
+        self.st_files.set(str(total_rows))
+        self.st_ok.set(str(successful))
+        self.st_fail.set(str(failed))
+        summary = f"Summary: {successful} Successful, {failed} Fail (of {n} patients)"
+        self._log("ok" if not failed else "warn", summary)
+        self._log("info", f"Total DICOM rows: {total_rows}")
+        self._log("info", f"Audit log saved to: {csv_path}")
+        self._set_busy(False, "Done · " + summary.replace("Summary: ", ""))
+        self._set_dot(OK if not failed else ERR)
+        QMessageBox.information(
+            self, "Anonymization finished",
+            f"{summary}\n\nTotal DICOM rows: {total_rows}\n\nAudit log:\n{csv_path}",
+        )
+
+    def _on_failed(self, title: str, tb: str) -> None:
+        self._log("err", f"{title}\n{tb}")
+        self._reset_progress("Idle")
+        self._set_busy(False, title)
+        self._set_dot(ERR)
+        self.nb.setCurrentIndex(2)
+        last = tb.strip().splitlines()[-1] if tb.strip() else ""
+        QMessageBox.critical(self, title, f"{last}\n\nSee the Log tab for details.")
+
+    # ---------------------------------------------------------------- close
+    def closeEvent(self, event) -> None:
+        if self.busy:
+            btn = QMessageBox.question(
+                self, "Job running", "A job is still running. Quit anyway?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            )
+            if btn != QMessageBox.Yes:
+                event.ignore()
+                return
+        event.accept()
+
+
+def load_dark_palette(app: QApplication) -> None:
+    app.setStyle("Fusion")
+    palette = QPalette()
+    palette.setColor(QPalette.Window, QColor(BG))
+    palette.setColor(QPalette.WindowText, QColor(TEXT))
+    palette.setColor(QPalette.Base, QColor(BG_ALT))
+    palette.setColor(QPalette.AlternateBase, QColor(ROW_ODD))
+    palette.setColor(QPalette.Text, QColor(TEXT))
+    palette.setColor(QPalette.Button, QColor(CARD))
+    palette.setColor(QPalette.ButtonText, QColor(TEXT))
+    palette.setColor(QPalette.Highlight, QColor(SEL))
+    palette.setColor(QPalette.HighlightedText, QColor(TEXT))
+    palette.setColor(QPalette.ToolTipBase, QColor("#111827"))
+    palette.setColor(QPalette.ToolTipText, QColor(TEXT))
+    palette.setColor(QPalette.PlaceholderText, QColor(FAINT))
+    app.setPalette(palette)
+
+    app.setStyleSheet(
+        f"""
+        QWidget {{ background: {BG}; color: {TEXT}; font-family: 'Segoe UI'; }}
+        QLabel {{ background: transparent; }}
+        QFrame#header, QFrame#statusbar {{ background: {BG_ALT}; }}
+        QFrame#card {{ background: {CARD}; border: 1px solid {BORDER}; border-radius: 4px; }}
+        QLabel#pathField {{
+            background: {FIELD};
+            border: 1px solid {BORDER};
+            border-radius: 3px;
+            padding: 5px 8px;
+            font-family: Consolas;
+            font-size: 9pt;
+        }}
+        QPushButton {{
+            border: 1px solid {ACCENT_DEEP};
+            background: {CARD};
+            color: {ACCENT};
+            padding: 7px 14px;
+            font-weight: bold;
+            font-size: 10pt;
+            border-radius: 3px;
+        }}
+        QPushButton:hover {{ background: {ACCENT_HOVER}; border-color: {ACCENT}; }}
+        QPushButton:disabled {{ color: {FAINT}; border-color: {BORDER}; }}
+        QPushButton[kind="primary"] {{
+            background: {PRIMARY}; color: white; border-color: {PRIMARY};
+        }}
+        QPushButton[kind="primary"]:hover {{ background: {PRIMARY_HOVER}; }}
+        QPushButton[kind="primary"]:disabled {{ background: #17304f; color: #4a6a8f; }}
+        QPushButton[kind="small"] {{ padding: 5px 12px; font-size: 9pt; }}
+        QPushButton[kind="link"] {{
+            border: none; background: transparent; color: {MUTED};
+        }}
+        QPushButton[kind="link"]:hover {{ color: {TEXT}; background: {CARD}; }}
+        QProgressBar {{
+            background: {FIELD};
+            border: none;
+            border-radius: 4px;
+        }}
+        QProgressBar::chunk {{ background: {ACCENT}; border-radius: 4px; }}
+        QTabWidget::pane {{ border: none; top: 0px; }}
+        QTabBar::tab {{
+            background: {BG}; color: {MUTED};
+            padding: 6px 16px; font-weight: bold; font-size: 10pt;
+            border: none;
+        }}
+        QTabBar::tab:selected {{ color: {ACCENT}; }}
+        QTabBar::tab:hover {{ color: {TEXT}; }}
+        QScrollBar:vertical {{
+            background: {BG_ALT}; width: 10px; border: none;
+        }}
+        QScrollBar::handle:vertical {{
+            background: {CARD}; min-height: 30px; border-radius: 5px;
+        }}
+        QScrollBar::handle:vertical:hover {{ background: {ACCENT_DEEP}; }}
+        QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; }}
+        QScrollBar:horizontal {{ background: {BG_ALT}; height: 10px; border: none; }}
+        QScrollBar::handle:horizontal {{
+            background: {CARD}; min-width: 30px; border-radius: 5px;
+        }}
+        """
+    )
 
 
 def main() -> int:
-    app = App()
-    app.mainloop()
-    return 0
+    app = QApplication(sys.argv)
+    load_dark_palette(app)
+    win = App()
+    win.show()
+    return app.exec()
 
 
 if __name__ == "__main__":
