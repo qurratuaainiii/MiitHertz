@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import html
 import os
 import shutil
 import subprocess
@@ -31,13 +32,17 @@ if sys.stderr is None:
     sys.stderr = io.StringIO()
 
 import pandas as pd
+import pydicom
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtGui import QColor, QFont, QPalette
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
+    QDialog,
+    QComboBox,
     QFileDialog,
     QGridLayout,
+    QLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -47,7 +52,10 @@ from PySide6.QtWidgets import (
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
-    QTabWidget,
+    QStackedWidget,
+    QScrollArea,
+    QSizePolicy,
+    QLineEdit,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -57,28 +65,29 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import anon  # noqa: E402  (the unchanged logic module)
 
 # ----------------------------------------------------------------------------
-# Palette (dark dashboard)
+# Palette — flat clinical workspace
 # ----------------------------------------------------------------------------
-BG = "#0b111c"          # window background
-BG_ALT = "#0e1622"      # header strip / status bar / table body
-CARD = "#121b2b"        # card panels
-BORDER = "#1e2a3d"      # card borders
-FIELD = "#0d1420"       # entry fields
-ROW_EVEN = "#101927"
-ROW_ODD = "#0d1522"
-SEL = "#16324a"         # selection highlight
-TEXT = "#e8eef7"
-MUTED = "#8fa3bd"
-FAINT = "#5c718c"
-ACCENT = "#22d3ee"      # cyan
-ACCENT_DEEP = "#0e7490"
-ACCENT_HOVER = "#16324a"
-PRIMARY = "#2563eb"
-PRIMARY_HOVER = "#3b82f6"
-PURPLE = "#a78bfa"
-OK = "#34d399"
-ERR = "#f87171"
-WARN = "#fbbf24"
+BG = "#ffffff"
+BG_ALT = "#f5f7f9"
+CARD = "#ffffff"
+BORDER = "#dce4e8"
+FIELD = "#ffffff"
+ROW_EVEN = "#ffffff"
+ROW_ODD = "#f6f8fa"
+SEL = "#dcefeb"
+TEXT = "#172b3a"
+MUTED = "#526578"
+FAINT = "#64748b"
+ACCENT = "#0f766e"
+ACCENT_DEEP = "#115e59"
+ACCENT_HOVER = "#eaf5f2"
+HEADER_BG = "#eef7f5"
+PRIMARY = ACCENT
+PRIMARY_HOVER = ACCENT_DEEP
+PURPLE = TEXT
+OK = "#16734f"
+ERR = "#a12832"
+WARN = "#93600a"
 
 # Same column order as anon.main(), minus anonym_id (duplicates subject_id).
 COLUMN_ORDER = [
@@ -252,9 +261,7 @@ class AnonymizeWorker(QThread):
                 self.log.emit("warn", line)
             if not folders:
                 self.log.emit("warn", "No patient folders found in the copy.")
-                self.box.emit("warning", "No patients",
-                              f"No patient folders found under:\n\n{self.out}")
-                self.phase.emit("Idle", 0)
+                self.failed.emit("No patients", f"No patient folders found under: {self.out}")
                 return
 
             total = sum(len(anon.collect_dicom_files(f)) for f in folders)
@@ -340,36 +347,27 @@ def make_button(text: str, kind: str = "outline", tip: str = "") -> QPushButton:
     btn = QPushButton(text)
     btn.setProperty("kind", kind)
     btn.setCursor(Qt.PointingHandCursor)
+    btn.setFixedHeight(40 if kind != "small" else 34)
+    btn.setMinimumWidth(116 if kind != "small" else 88)
+    btn.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
     if tip:
         btn.setToolTip(tip)
     return btn
 
 
-class StatCard(QFrame):
+class StatCard(QWidget):
+    """Unboxed metric: typography instead of a dashboard card."""
     def __init__(self, caption: str, colour: str):
         super().__init__()
-        self.setObjectName("statCard")
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(12, 6, 12, 6)
-        lay.setSpacing(0)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(3)
         self.value = QLabel("–")
-        self.value.setObjectName("statValue")
-        self.value.setStyleSheet(f"color: {colour};")
-        self.value.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.value.setStyleSheet(f"color: {colour}; font-size: 21pt; font-weight: 600;")
         cap = QLabel(caption)
-        cap.setStyleSheet(f"color: {MUTED}; font-size: 8pt; font-weight: bold;")
+        cap.setStyleSheet(f"color: {MUTED}; font-size: 10pt;")
         lay.addWidget(self.value)
         lay.addWidget(cap)
-        self.setStyleSheet(
-            """
-            #statCard {
-                background: #121b2b;
-                border: 1px solid #1e2a3d;
-                border-top: 3px solid %s;
-                border-radius: 4px;
-            }
-            """ % colour
-        )
 
     def set(self, text: str) -> None:
         self.value.setText(text)
@@ -382,8 +380,12 @@ class App(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("NullPulse by MiitHertz")
-        self.resize(1100, 720)
-        self.setMinimumSize(900, 600)
+        # Use logical pixels and fit the actual available desktop (including Windows DPI scaling).
+        self.setMinimumSize(680, 460)
+        screen = QApplication.primaryScreen()
+        area = screen.availableGeometry() if screen else None
+        self.resize(min(1000, max(680, area.width() - 40)) if area else 960,
+                    min(670, max(460, area.height() - 64)) if area else 620)
 
         self.busy = False
         self._auto_output = ""
@@ -397,209 +399,312 @@ class App(QMainWindow):
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self) -> None:
-        central = QWidget()
-        self.setCentralWidget(central)
-        root_lay = QVBoxLayout(central)
-        root_lay.setContentsMargins(0, 0, 0, 0)
-        root_lay.setSpacing(0)
-
-        # ---------- header ----------
-        header = QFrame()
-        header.setObjectName("header")
-        hl = QHBoxLayout(header)
-        hl.setContentsMargins(20, 10, 20, 8)
-        icon = QLabel("◈")
-        icon.setStyleSheet(f"color: {PRIMARY}; font-size: 20pt;")
-        title = QLabel("NULLPULSE")
-        title.setStyleSheet(f"color: {TEXT}; font-size: 18pt; font-weight: bold; letter-spacing: 2px;")
-        byline = QLabel("by MiitHertz")
-        byline.setStyleSheet(f"color: {ACCENT}; font-size: 9pt; font-weight: bold;")
-        subtitle = QLabel("Anonymize MRI patient folders and keep an audit log — "
-                          "your originals are never modified")
-        subtitle.setStyleSheet(f"color: {MUTED}; font-size: 9pt;")
-        badge = QLabel("LOCAL · OFFLINE")
-        badge.setStyleSheet(
-            f"color: {ACCENT}; border: 1px solid {ACCENT_DEEP}; "
-            "border-radius: 4px; padding: 3px 10px; font-size: 9pt; font-weight: bold;"
-        )
-        title_col = QVBoxLayout()
-        title_col.setSpacing(0)
-        title_col.addWidget(title)
-        title_col.addWidget(byline)
-        title_col.addWidget(subtitle)
-        hl.addWidget(icon)
-        hl.addSpacing(10)
-        hl.addLayout(title_col)
-        hl.addStretch()
-        hl.addWidget(badge, alignment=Qt.AlignVCenter)
-        root_lay.addWidget(header)
-
-        # ---------- body ----------
-        body = QWidget()
-        body_lay = QVBoxLayout(body)
-        body_lay.setContentsMargins(18, 10, 18, 6)
-        body_lay.setSpacing(10)
-        root_lay.addWidget(body, 1)
-
-        # folders card
-        card = QFrame()
-        card.setObjectName("card")
-        cl = QGridLayout(card)
-        cl.setContentsMargins(14, 8, 14, 8)
-        cl.setHorizontalSpacing(10)
-        cl.setVerticalSpacing(4)
-        section = QLabel("01 · SELECT FOLDERS")
-        section.setStyleSheet(f"color: {ACCENT}; font-size: 9pt; font-weight: bold;")
-        cl.addWidget(section, 0, 0, 1, 2)
-
-        lbl1 = QLabel("Master root folder")
-        self.ent_root = QLabel("")
-        self.ent_root.setObjectName("pathField")
-        btn_browse = make_button("Browse…", "small", "Pick the master folder")
-        btn_browse.clicked.connect(self._browse)
-        self.btn_browse = btn_browse
-        cl.addWidget(lbl1, 1, 0)
-        cl.addWidget(self.ent_root, 1, 1)
-        cl.addWidget(btn_browse, 1, 2)
-
-        lbl2 = QLabel("Output folder")
-        self.ent_output = QLabel("")
-        self.ent_output.setObjectName("pathField")
-        btn_browse_out = make_button("Browse…", "small",
-                                     "Where the anonymized copy goes")
-        btn_browse_out.clicked.connect(self._browse_output)
-        self.btn_browse_out = btn_browse_out
-        cl.addWidget(lbl2, 2, 0)
-        cl.addWidget(self.ent_output, 2, 1)
-        cl.addWidget(btn_browse_out, 2, 2)
-
-        note = QLabel("The CSV audit log is saved inside the output folder as "
-                      "anonymization_log.csv.")
-        note.setStyleSheet(f"color: {MUTED}; font-size: 8pt; font-style: italic;")
-        cl.addWidget(note, 3, 1, Qt.AlignLeft)
-        cl.setColumnStretch(1, 1)
-
-        # keep a QLineEdit-like editable state: use QLabel + browse only,
-        # values tracked in plain strings
         self._root_text = ""
         self._output_text = ""
+        self._actual_csv = None
+        self._review_ready = False
+        self._completed = False
+        self._return_page = 3
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(28, 12, 28, 10)
+        root.setSpacing(8)
 
-        body_lay.addWidget(card)
+        def label(text, size=10, color=TEXT, bold=False):
+            w = QLabel(text)
+            w.setTextFormat(Qt.PlainText)
+            w.setWordWrap(False)
+            w.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
+            w.setStyleSheet(f"color: {color}; font-size: {size}pt; font-weight: {600 if bold else 400};")
+            return w
 
-        # actions
-        actions = QHBoxLayout()
-        self.btn_scan = make_button("02  Scan / Preview", "outline",
-                                    "Read-only preview. Nothing is changed.")
-        self.btn_scan.clicked.connect(self._on_scan)
-        self.btn_anon = make_button("03  Anonymize", "primary",
-                                    "Copies the master folder to the output "
-                                    "folder, then anonymizes the copy.")
-        self.btn_anon.clicked.connect(self._on_anonymize)
-        self.btn_open_folder = make_button("Open folder", "link",
-                                           "Open the anonymized output folder.")
-        self.btn_open_folder.clicked.connect(self._open_folder)
-        self.btn_open_csv = make_button("Open CSV", "link",
-                                        "Open the CSV audit log.")
-        self.btn_open_csv.clicked.connect(self._open_csv)
-        actions.addWidget(self.btn_scan)
-        actions.addWidget(self.btn_anon)
-        actions.addSpacing(10)
-        actions.addStretch()
-        actions.addWidget(self.btn_open_folder)
-        actions.addWidget(self.btn_open_csv)
-        body_lay.addLayout(actions)
+        def line():
+            w = QFrame()
+            w.setFrameShape(QFrame.HLine)
+            w.setFixedHeight(1)
+            w.setStyleSheet(f"background: {BORDER}; border: none;")
+            return w
 
-        # stats
+        def page():
+            w = QWidget()
+            lay = QVBoxLayout(w)
+            lay.setContentsMargins(0, 8, 0, 4)
+            lay.setSpacing(8)
+            lay.setSizeConstraint(QLayout.SetMinimumSize)
+            return w, lay
+
+        def add_page(w):
+            # The scroll area is a fallback for small laptop screens; content
+            # can never be squeezed below its natural minimum height.
+            sc = QScrollArea()
+            sc.setWidgetResizable(True)
+            sc.setFrameShape(QFrame.NoFrame)
+            sc.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+            sc.setWidget(w)
+            self.nb.addWidget(sc)
+
+        def heading(lay, title, subtitle):
+            lay.addWidget(label(title, 19, TEXT, True))
+            sub = label(subtitle, 10, MUTED)
+            sub.setWordWrap(True)
+            lay.addWidget(sub)
+
+        def button(text, slot, kind="outline"):
+            w = make_button(text, kind)
+            w.clicked.connect(slot)
+            return w
+
+        # Shared header and three-step navigation (not clickable).
+        hero = QFrame()
+        hero.setObjectName("heroPanel")
+        hero_lay = QHBoxLayout(hero)
+        hero_lay.setContentsMargins(20, 10, 20, 10)
+        hero_lay.setSpacing(12)
+        brand = QVBoxLayout()
+        brand.setSpacing(2)
+        brand.addWidget(label("NullPulse", 19, TEXT, True))
+        brand.addWidget(label("by MiitHertz  ·  DICOM Privacy Workspace", 10, MUTED))
+        hero_lay.addLayout(brand, 1)
+        hero_lay.addWidget(label("🔒  Local processing", 10, ACCENT, True), alignment=Qt.AlignVCenter)
+        root.addWidget(hero)
+        root.addWidget(line())
+        steps = QHBoxLayout()
+        steps.setSpacing(18)
+        self.step_labels = []
+        for i, text in enumerate(("01  Select data", "02  Review files", "03  Results")):
+            if i:
+                steps.addWidget(label("›", 14, FAINT))
+            w = label(text, 11, MUTED, True)
+            steps.addWidget(w)
+            self.step_labels.append(w)
+        steps.addStretch(1)
+        root.addLayout(steps)
+        root.addWidget(line())
+
+        self.nb = QStackedWidget()
+        root.addWidget(self.nb, 1)
+
+        # Page 0 — review. Keep the full preview table from the original GUI.
+        review, rl = page()
+        heading(rl, "Review patient data", "Check the selected files before processing a copy.")
+        self.review_note = label("Scanning the selected folder…", 10, MUTED)
+        self.review_note.setWordWrap(True)
+        rl.addWidget(self.review_note)
         stats = QHBoxLayout()
-        stats.setSpacing(8)
-        self.st_patients = StatCard("PATIENTS", ACCENT)
-        self.st_files = StatCard("DICOM FILES", PURPLE)
-        self.st_ok = StatCard("SUCCESSFUL", OK)
-        self.st_fail = StatCard("FAILED", ERR)
-        for w in (self.st_patients, self.st_files, self.st_ok, self.st_fail):
-            stats.addWidget(w, 1)
-        body_lay.addLayout(stats)
-
-        # progress
-        prog = QHBoxLayout()
-        self.progress = QProgressBar()
-        self.progress.setTextVisible(False)
-        self.progress.setFixedHeight(8)
-        self.var_progress = QLabel("Idle")
-        self.var_progress.setStyleSheet(f"color: {MUTED}; font-size: 9pt;")
-        prog.addWidget(self.progress, 1)
-        prog.addWidget(self.var_progress)
-        body_lay.addLayout(prog)
-
-        # tabs
-        self.nb = QTabWidget()
-        self.nb.setDocumentMode(True)
-
-        # --- Scan / Preview tab ---
+        self.st_patients = StatCard("Patient folders", TEXT)
+        self.st_files = StatCard("DICOM files", TEXT)
+        stats.addWidget(self.st_patients)
+        stats.addWidget(self.st_files)
+        stats.addStretch(2)
+        rl.addLayout(stats)
         self.tree_scan = self._make_table(
-            ["FOLDER", "SUBJECT ID", "LAYOUT", "IMAGING SETS", "DICOM FILES"],
-            [230, 130, 110, 290, 100],
-            [True, False, False, True, False],
-            ["left", "left", "left", "left", "right"],
-            "Choose a folder and click Scan to preview patients",
-        )
-        self.nb.addTab(self.tree_scan, "  Scan / Preview  ")
+            ["PATIENT FOLDER", "SUBJECT ID", "LAYOUT", "IMAGING SETS", "FILES"],
+            [210, 115, 100, 230, 70], [True, False, False, True, False],
+            ["left", "left", "left", "left", "right"], "No files to display")
+        rl.addWidget(self.tree_scan, 1)
+        limitation = label("Four DICOM metadata fields will be replaced. Other identifiers may remain.", 10, MUTED)
+        limitation.setWordWrap(True)
+        rl.addWidget(limitation)
+        self.review_output = label("", 10, MUTED)
+        self.review_output.setWordWrap(True)
+        rl.addWidget(self.review_output)
+        self.btn_back = button("Back", self._back_to_select, "link")
+        self.btn_anon = button("Anonymize data", self._on_anonymize, "primary")
+        # Review controls are placed in the fixed footer below.
+        add_page(review)
 
-        # --- Results tab ---
+        # Page 1 — processing and results, with only relevant actions visible.
+        result, pl = page()
+        self.result_title = label("Processing patient data", 22, TEXT, True)
+        self.result_subtitle = label("Keep NullPulse open until processing finishes.", 10, MUTED)
+        self.result_subtitle.setWordWrap(True)
+        pl.addWidget(self.result_title)
+        pl.addWidget(self.result_subtitle)
+        metrics = QHBoxLayout()
+        self.st_ok = StatCard("Patients successful", OK)
+        self.st_fail = StatCard("Patients with errors", TEXT)
+        metrics.addWidget(self.st_ok)
+        metrics.addWidget(self.st_fail)
+        self.st_processed_files = StatCard("Files in successful folders", TEXT)
+        metrics.addWidget(self.st_processed_files)
+        metrics.addStretch(1)
+        pl.addLayout(metrics)
         self.tree_res = self._make_table(
-            ["FOLDER", "SUBJECT ID", "FILES", "STATUS", "ERROR"],
-            [220, 120, 80, 130, 360],
-            [True, False, False, False, True],
-            ["left", "left", "right", "left", "left"],
-            "Results appear here after you click Anonymize",
-        )
-        self.nb.addTab(self.tree_res, "  Anonymize results  ")
+            ["PATIENT FOLDER", "SUBJECT ID", "FILES", "STATUS", "DETAILS"],
+            [200, 110, 70, 125, 260], [True, False, False, False, True],
+            ["left", "left", "right", "left", "left"], "Results will appear as processing progresses")
+        pl.addWidget(self.tree_res, 1)
+        self.changed_note = label("", 10, TEXT)
+        self.changed_note.setWordWrap(True)
+        pl.addWidget(self.changed_note)
+        self.result_warning = label("", 10, MUTED)
+        self.result_warning.setWordWrap(True)
+        pl.addWidget(self.result_warning)
+        self.result_destination = label("", 10, MUTED)
+        self.result_destination.setWordWrap(True)
+        pl.addWidget(self.result_destination)
+        self.btn_new = button("Start new session", self._new_session, "link")
+        self.btn_open_csv = button("Verify changes", self._verify_changes)
+        self.btn_open_folder = button("Open processed files", self._open_folder, "primary")
+        # Results controls are placed in the fixed footer below.
+        add_page(result)
 
-        # --- Log tab ---
-        logw = QWidget()
-        ll = QVBoxLayout(logw)
-        ll.setContentsMargins(4, 6, 4, 6)
+        # Page 2 — technical details, out of the normal workflow.
+        logs, ll = page()
+        heading(ll, "Technical details", "Diagnostic information for troubleshooting. Logs may contain sensitive paths.")
         tools = QHBoxLayout()
+        tools.addWidget(button("Back", self._return_from_logs, "link"))
         tools.addStretch()
-        btn_copy = make_button("Copy log", "small")
-        btn_copy.clicked.connect(self._copy_log)
-        btn_clear = make_button("Clear log", "small")
-        btn_clear.clicked.connect(self._clear_log)
-        tools.addWidget(btn_copy)
-        tools.addWidget(btn_clear)
+        self.btn_copy_log = button("Copy log", self._copy_log, "small")
+        tools.addWidget(self.btn_copy_log)
+        tools.addWidget(button("Clear log", self._clear_log, "small"))
         ll.addLayout(tools)
         self.txt = QTextEdit()
         self.txt.setReadOnly(True)
-        self.txt.setFont(QFont("Consolas", 9))
-        self.txt.setStyleSheet(
-            f"background: {BG_ALT}; color: {TEXT}; border: 1px solid {BORDER};"
-            f"selection-background-color: {SEL}; padding: 6px;"
-        )
-        self.txt.setPlaceholderText("Log output appears here…")
+        self.txt.setFont(QFont("Consolas", 10))
+        self.txt.setPlaceholderText("Technical messages appear here.")
         ll.addWidget(self.txt, 1)
-        self.nb.addTab(logw, "  Log  ")
+        add_page(logs)
 
-        body_lay.addWidget(self.nb, 1)
+        # Page 3 — landing / folder selection. No dashboard cards.
+        select, sl = page()
+        heading(sl, "Prepare patient data", "Choose the folder containing your MRI patient folders.")
+        sl.addWidget(label("Patient data folder", 11, TEXT, True))
+        row = QHBoxLayout()
+        self.ent_root = QLineEdit()
+        self.ent_root.setReadOnly(True)
+        self.ent_root.setFixedHeight(40)
+        self.ent_root.setMinimumWidth(0)
+        self.ent_root.setPlaceholderText("No folder selected")
+        self.btn_browse = button("Browse folder…", self._browse, "primary")
+        row.addWidget(self.ent_root, 1)
+        row.addWidget(self.btn_browse)
+        sl.addLayout(row)
+        folder_hint = label("Select the parent folder, not an individual patient's folder.", 10, MUTED)
+        folder_hint.setWordWrap(True)
+        sl.addWidget(folder_hint)
+        sl.addSpacing(2)
+        sl.addWidget(label("Output destination", 11, TEXT, True))
+        row = QHBoxLayout()
+        self.ent_output = QLineEdit()
+        self.ent_output.setReadOnly(True)
+        self.ent_output.setFixedHeight(40)
+        self.ent_output.setMinimumWidth(0)
+        self.ent_output.setPlaceholderText("Automatically assigned after folder selection")
+        self.btn_browse_out = button("Change location", self._browse_output)
+        self.btn_browse_out.setFixedWidth(156)
+        self.btn_browse.setFixedWidth(156)
+        row.addWidget(self.ent_output, 1)
+        row.addWidget(self.btn_browse_out)
+        sl.addLayout(row)
+        sl.addWidget(label("A separate copy will be created at this location.", 10, MUTED))
+        sl.addSpacing(2)
+        sl.addWidget(line())
+        original_note = label("✓  Original files are not modified by the desktop workflow.", 11, ACCENT, True)
+        original_note.setWordWrap(True)
+        sl.addWidget(original_note)
+        privacy = label("Audit report contains original patient identifiers. Store it securely.", 10, MUTED)
+        privacy.setWordWrap(True)
+        sl.addWidget(privacy)
+        sl.addStretch(1)
+        add_page(select)
 
-        # ---------- status bar ----------
-        sb = QFrame()
-        sb.setObjectName("statusbar")
-        sl = QHBoxLayout(sb)
-        sl.setContentsMargins(20, 5, 20, 5)
-        self.status_dot = QLabel("●")
-        self.status_dot.setStyleSheet(f"color: {FAINT}; font-size: 9pt;")
-        self.var_status = QLabel("Ready")
-        self.var_status.setStyleSheet(f"color: {MUTED}; font-size: 9pt; font-weight: bold;")
-        self.var_path = QLabel("")
-        self.var_path.setStyleSheet(f"color: {FAINT}; font-size: 9pt; font-family: Consolas;")
-        sl.addWidget(self.status_dot)
-        sl.addWidget(self.var_status)
-        sl.addStretch()
-        sl.addWidget(self.var_path)
-        root_lay.addWidget(sb)
+        # Keep the primary action outside the scroll area on the selection page.
+        self.btn_scan = button("Review files  →", self._on_scan, "primary")
+        self.btn_scan.setMinimumWidth(156)
 
-        self._lockable = [self.btn_browse, self.btn_browse_out,
-                          self.btn_scan, self.btn_anon]
+        # Shared progress and quiet footer.
+        self.progress_panel = QWidget()
+        pr = QVBoxLayout(self.progress_panel)
+        pr.setContentsMargins(0, 0, 0, 0)
+        pr.setSpacing(4)
+        self.var_progress = label("Idle", 10, MUTED)
+        self.progress = QProgressBar()
+        self.progress.setTextVisible(False)
+        self.progress.setFixedHeight(7)
+        pr.addWidget(self.var_progress)
+        pr.addWidget(self.progress)
+        root.addWidget(self.progress_panel)
+        root.addWidget(line())
+        footer = QHBoxLayout()
+        self.status_dot = label("●", 10, FAINT)
+        self.var_status = label("Ready", 10, MUTED)
+        self.var_status.setWordWrap(True)
+        self.var_path = QLabel("")  # kept for existing callbacks; paths shown on relevant pages
+        self.var_path.hide()
+        self.btn_details = button("Technical details", self._show_logs, "link")
+        self.btn_details.setFixedHeight(30)
+        footer.addWidget(self.status_dot)
+        footer.addWidget(self.var_status)
+        footer.addWidget(self.btn_details)
+        footer.addStretch(1)
+        footer.addWidget(self.btn_back)
+        footer.addWidget(self.btn_anon)
+        footer.addWidget(self.btn_new)
+        footer.addWidget(self.btn_open_csv)
+        footer.addWidget(self.btn_open_folder)
+        footer.addWidget(self.btn_scan)
+        root.addLayout(footer)
+        self._lockable = [self.btn_browse, self.btn_browse_out, self.btn_scan,
+                          self.btn_anon, self.btn_back, self.btn_new, self.btn_details]
+        self.nb.currentChanged.connect(self._refresh_ui)
+        self.nb.setCurrentIndex(3)
+        self._refresh_ui()
+
+    def _refresh_ui(self, *_):
+        index = self.nb.currentIndex()
+        step = {3: 0, 0: 1, 1: 2, 2: {3: 0, 0: 1, 1: 2}.get(self._return_page, 0)}.get(index, 0)
+        for i, w in enumerate(self.step_labels):
+            w.setStyleSheet(f"color: {ACCENT if i == step else MUTED}; font-size: 11pt; font-weight: {700 if i == step else 400};")
+        self.btn_scan.setVisible(index == 3)
+        self.btn_scan.setEnabled(not self.busy and bool(self._root_text))
+        browse_kind = "outline" if self._root_text else "primary"
+        if self.btn_browse.property("kind") != browse_kind:
+            self.btn_browse.setProperty("kind", browse_kind)
+            self.btn_browse.style().unpolish(self.btn_browse)
+            self.btn_browse.style().polish(self.btn_browse)
+        self.btn_browse_out.setEnabled(not self.busy and bool(self._root_text))
+        self.btn_back.setVisible(index == 0 and not self.busy)
+        self.btn_anon.setVisible(index == 0 and not self.busy)
+        self.btn_anon.setEnabled(not self.busy and self._review_ready)
+        self.btn_new.setVisible(index == 1 and not self.busy)
+        self.btn_open_folder.setVisible(index == 1 and not self.busy and self._completed)
+        self.btn_open_csv.setVisible(index == 1 and not self.busy and self._completed and self._actual_csv is not None)
+        self.btn_details.setVisible(index != 2 and not self.busy)
+        self.status_dot.setVisible(self.busy)
+        self.var_status.setVisible(self.busy)
+        self.progress_panel.setVisible(self.busy)
+
+    def _back_to_select(self):
+        if not self.busy:
+            self._review_ready = False
+            self.nb.setCurrentIndex(3)
+
+    def _show_logs(self):
+        if not self.busy:
+            self.btn_copy_log.setText("Copy log")
+            self._return_page = self.nb.currentIndex()
+            self.nb.setCurrentIndex(2)
+
+    def _return_from_logs(self):
+        self.nb.setCurrentIndex(self._return_page)
+
+    def _new_session(self):
+        if self.busy:
+            return
+        self._root_text = self._output_text = self._auto_output = ""
+        self._actual_csv = None
+        self._completed = self._review_ready = False
+        self._display_paths()
+        self.tree_scan.setRowCount(0)
+        self.tree_res.setRowCount(0)
+        self.txt.clear()
+        for metric in (self.st_patients, self.st_files, self.st_ok, self.st_fail):
+            metric.set("–")
+        self._reset_progress()
+        self.nb.setCurrentIndex(3)
+        self._set_busy(False, "Ready")
 
     def _make_table(self, headers, widths, stretches, aligns, empty_text):
         t = QTableWidget(0, len(headers))
@@ -608,6 +713,9 @@ class App(QMainWindow):
         t.setEditTriggers(QTableWidget.NoEditTriggers)
         t.setSelectionBehavior(QTableWidget.SelectRows)
         t.setShowGrid(False)
+        t.setMinimumHeight(110)
+        t.verticalHeader().setDefaultSectionSize(34)
+        t.horizontalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         t.setAlternatingRowColors(True)
         t.setStyleSheet(
             f"""
@@ -647,8 +755,8 @@ class App(QMainWindow):
 
     def _set_empty(self, t: QTableWidget, empty: bool) -> None:
         if empty:
-            t._empty.setGeometry(t.viewport().rect())
             t._empty.setParent(t.viewport())
+            t._empty.setGeometry(t.viewport().rect())
             t._empty.show()
         else:
             t._empty.hide()
@@ -658,11 +766,12 @@ class App(QMainWindow):
         t.insertRow(r)
         for c, v in enumerate(values):
             item = QTableWidgetItem(str(v))
+            item.setToolTip(str(v))
             if c == 4 and t is self.tree_scan:   # DICOM FILES column
                 item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
             if c == 2 and t is self.tree_res:    # FILES column
                 item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            if colour:
+            if colour and t is self.tree_res and c == 3:
                 item.setForeground(QColor(colour))
             item.setBackground(QColor(ROW_EVEN if r % 2 == 0 else ROW_ODD))
             t.setItem(r, c, item)
@@ -674,15 +783,16 @@ class App(QMainWindow):
         ts = datetime.now().strftime("%H:%M:%S")
         colour = {"info": TEXT, "ok": OK, "err": ERR, "warn": WARN}.get(level, TEXT)
         self.txt.append(f'<span style="color:{FAINT}">[{ts}]</span> '
-                        f'<span style="color:{colour}">{text}</span>')
+                        f'<span style="color:{colour}">{html.escape(str(text))}</span>')
         self.txt.verticalScrollBar().setValue(self.txt.verticalScrollBar().maximum())
 
     def _clear_log(self) -> None:
         self.txt.clear()
+        self.btn_copy_log.setText("Copy log")
 
     def _copy_log(self) -> None:
         QApplication.clipboard().setText(self.txt.toPlainText())
-        self.var_status.setText("Log copied to clipboard")
+        self.btn_copy_log.setText("Copied")
 
     def _set_dot(self, colour: str) -> None:
         self.status_dot.setStyleSheet(f"color: {colour}; font-size: 9pt;")
@@ -692,6 +802,7 @@ class App(QMainWindow):
         for w in self._lockable:
             w.setEnabled(not busy)
         self.var_status.setText(status or ("Working…" if busy else "Ready"))
+        self._refresh_ui()
         if busy:
             self._set_dot(ACCENT)
         elif status and ("complete" in status or "Done" in status):
@@ -719,6 +830,9 @@ class App(QMainWindow):
     def _display_paths(self) -> None:
         self.ent_root.setText(self._root_text)
         self.ent_output.setText(self._output_text)
+        self.ent_root.setToolTip(self._root_text)
+        self.ent_output.setToolTip(self._output_text)
+        self._refresh_ui()
 
     def _get_root(self) -> Path | None:
         text = self._root_text.strip()
@@ -736,17 +850,18 @@ class App(QMainWindow):
     def _warn_wrong_level(self, root: Path) -> bool:
         """True if the user was warned about a patient-level folder and cancelled."""
         if anon.SUBJECT_ID_RE.search(root.name):
-            btn = QMessageBox.question(
-                self, "Check the selected folder",
-                f'"{root.name}" looks like a single patient folder, not the master '
-                "root folder.\n\nChoose its parent folder instead.\n\n"
-                "Continue anyway?",
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
-            )
-            if btn != QMessageBox.Yes:
-                self._log("warn", f"Cancelled: {root.name} looks like a patient folder.")
+            box = QMessageBox(self)
+            box.setWindowTitle("Choose the main patient data folder")
+            box.setIcon(QMessageBox.Warning)
+            box.setText("This looks like an individual patient's folder.")
+            box.setInformativeText("Choose the folder containing all patient folders, not a single patient. If this really is the main folder, you may continue.")
+            choose = box.addButton("Choose another folder", QMessageBox.RejectRole)
+            proceed = box.addButton("Use this folder anyway", QMessageBox.AcceptRole)
+            box.setDefaultButton(choose)
+            box.exec()
+            if box.clickedButton() is not proceed:
+                self._log("warn", "Folder selection needs review.")
                 return True
-            self._log("warn", f"Continuing anyway: {root.name} looks like a patient folder.")
         return False
 
     def _get_output(self, root: Path) -> Path | None:
@@ -856,14 +971,118 @@ class App(QMainWindow):
                 "The output folder does not exist yet. Run Anonymize first.")
 
     def _open_csv(self) -> None:
-        out_text = self._output_text.strip()
-        if out_text:
-            csv_candidate = Path(self._default_csv(Path(out_text)))
-            if csv_candidate.is_file():
-                open_in_os(csv_candidate)
-                return
-        QMessageBox.information(
-            self, "No CSV yet", "The CSV log does not exist yet. Run Anonymize first.")
+        if self._actual_csv and self._actual_csv.is_file():
+            confirm = QMessageBox.question(self, "Sensitive audit report",
+                "This report contains original patient identifiers. Open it only in a secure environment. Continue?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if confirm == QMessageBox.Yes:
+                open_in_os(self._actual_csv)
+        else:
+            QMessageBox.information(self, "No audit report", "No audit report is available for this session.")
+
+    def _verify_changes(self) -> None:
+        if not self._actual_csv or not self._actual_csv.is_file():
+            QMessageBox.warning(self, "Report unavailable", "The audit report could not be found.")
+            return
+        consent = QMessageBox.question(self, "Sensitive patient information",
+            "Verification displays original patient identifiers for one selected file. Only continue in a private workspace.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if consent != QMessageBox.Yes:
+            return
+        try:
+            records = pd.read_csv(self._actual_csv, dtype=str, keep_default_na=False)
+            required = {"subject_id", "path", "anonym_path"}
+            if not required.issubset(records.columns) or records.empty:
+                raise ValueError("No file records are available to verify.")
+            records = records.to_dict("records")
+        except Exception as exc:
+            QMessageBox.warning(self, "Verification unavailable", str(exc))
+            return
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Verify metadata changes")
+        screen = self.screen().availableGeometry()
+        dialog.resize(min(780, screen.width() - 40), min(420, screen.height() - 80))
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(20, 16, 20, 16)
+        title = QLabel("Before and after")
+        title.setStyleSheet(f"font-size: 18pt; font-weight: 600; color: {TEXT};")
+        layout.addWidget(title)
+        note = QLabel("Select a DICOM file to compare its original metadata with the processed copy on disk.")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        picker = QComboBox()
+        picker.setMinimumHeight(36)
+        for i, row in enumerate(records):
+            picker.addItem(f"{row['subject_id']}  ·  File {i + 1}")
+        layout.addWidget(picker)
+        table = QTableWidget(4, 4)
+        table.setHorizontalHeaderLabels(["Metadata", "Before", "After", "Check"])
+        table.verticalHeader().hide()
+        table.setEditTriggers(QTableWidget.NoEditTriggers)
+        table.setWordWrap(True)
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        layout.addWidget(table, 1)
+        status = QLabel()
+        status.setTextFormat(Qt.PlainText)
+        status.setWordWrap(True)
+        layout.addWidget(status)
+        warning = QLabel("This checks only the four targeted fields in the selected file, not full DICOM de-identification.")
+        warning.setWordWrap(True)
+        warning.setStyleSheet(f"color: {MUTED};")
+        layout.addWidget(warning)
+        buttons = QHBoxLayout()
+        audit = make_button("Open detailed audit CSV", "link")
+        audit.clicked.connect(self._open_csv)
+        close = make_button("Done", "primary")
+        close.clicked.connect(dialog.accept)
+        buttons.addWidget(audit)
+        buttons.addStretch()
+        buttons.addWidget(close)
+        layout.addLayout(buttons)
+
+        fields = [("Patient name", "PatientName"), ("Patient ID", "PatientID"),
+                  ("Patient address", "PatientAddress"), ("Accession number", "AccessionNumber")]
+
+        def within(base, relative):
+            base = Path(base).resolve()
+            candidate = (base / relative).resolve()
+            if not candidate.is_relative_to(base) or not candidate.is_file():
+                raise ValueError("A source or processed file is missing or outside the selected folder.")
+            return candidate
+
+        def compare(i):
+            table.clearContents()
+            row = records[i]
+            try:
+                before = pydicom.dcmread(within(self._root_text, row["path"]), stop_before_pixels=True,
+                                         specific_tags=[k for _, k in fields], force=True)
+                after = pydicom.dcmread(within(self._output_text, row["anonym_path"]), stop_before_pixels=True,
+                                        specific_tags=[k for _, k in fields], force=True)
+                target = row["subject_id"]
+                matched = 0
+                for r, (name, key) in enumerate(fields):
+                    old = str(before.get(key, ""))
+                    new = str(after.get(key, ""))
+                    ok = bool(target) and new == target and key in after
+                    matched += int(ok)
+                    check = ("Matches ID" if old != new else "Already matched") if ok else "Mismatch"
+                    for c, val in enumerate((name, old or "(empty)", new or "(empty)", check)):
+                        item = QTableWidgetItem(val)
+                        if c == 3:
+                            item.setForeground(QColor(OK if ok else ERR))
+                        table.setItem(r, c, item)
+                table.resizeRowsToContents()
+                status.setText(f"{matched}/4 fields match subject ID {target} in this file." +
+                               ("" if matched == 4 else " Review this file before use."))
+                status.setStyleSheet(f"color: {OK if matched == 4 else ERR}; font-weight: 600;")
+            except Exception:
+                status.setText("Could not compare this file. The original or processed file may be missing or unreadable.")
+                status.setStyleSheet(f"color: {ERR};")
+        picker.currentIndexChanged.connect(compare)
+        compare(0)
+        dialog.exec()
 
     # -------------------------------------------------------------- actions
     def _on_scan(self) -> None:
@@ -872,11 +1091,14 @@ class App(QMainWindow):
             return
         if self._warn_wrong_level(root):
             return
+        self._review_ready = False
+        self.review_note.setText("Scanning the selected folder…")
+        self.review_output.setText("Output: " + self._output_text)
         self.tree_scan.setRowCount(0)
-        self._set_empty(self.tree_scan, True)
         for card in (self.st_patients, self.st_files, self.st_ok, self.st_fail):
             card.set("–")
         self.nb.setCurrentIndex(0)
+        self._set_empty(self.tree_scan, True)
         self.var_path.setText(str(root))
         self._log("info", f"Scanning {root}")
         self._set_busy(True, "Scanning…")
@@ -898,6 +1120,12 @@ class App(QMainWindow):
         self._log("ok", f"Scan complete: {len(rows)} patient folder(s), {total} DICOM file(s).")
         if skipped:
             self._log("warn", f"{skipped} hashed root folder(s) skipped.")
+        self._review_ready = bool(rows and total)
+        self.review_note.setText(
+            ("No DICOM files were found. Go back and choose another folder." if not total else
+             f"Review the {len(rows)} patient folder(s) below before continuing.")
+            + (f" {skipped} previously hashed folder(s) were skipped." if skipped else "")
+            + (" Some folders contain no DICOM files." if any(r[4] == 0 for r in rows) else ""))
         self._set_busy(False, f"Scan complete · {len(rows)} patient(s), {total} file(s)"
                        + (f" · {skipped} hashed folder(s) skipped" if skipped else ""))
         self._set_dot(OK)
@@ -907,6 +1135,8 @@ class App(QMainWindow):
                                 "No patient folders were found in this folder.")
 
     def _on_anonymize(self) -> None:
+        if self.busy or not self._review_ready:
+            return
         root = self._get_root()
         if not root:
             return
@@ -929,7 +1159,7 @@ class App(QMainWindow):
         btn = QMessageBox.question(
             self, "Confirm anonymization",
             "Your original folder will NOT be modified.\n\n"
-            f"Anonymized copies will be written to:\n{out}\n\n"
+            f"Processed copies will be written to:\n{out}\n\n"
             "The CSV audit log (with the original patient identifiers) will be "
             f"saved to:\n{csv_path}\n\nContinue?",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
@@ -937,11 +1167,19 @@ class App(QMainWindow):
         if btn != QMessageBox.Yes:
             return
 
+        self._completed = False
+        self._actual_csv = None
+        self.result_title.setText("Processing patient data")
+        self.result_subtitle.setText("Keep NullPulse open until processing finishes.")
+        self.result_warning.setText("")
+        self.changed_note.setText("")
+        self.st_processed_files.set("0")
+        self.result_destination.setText("Output: " + str(out))
         self.tree_res.setRowCount(0)
-        self._set_empty(self.tree_res, True)
         self.st_ok.set("0")
         self.st_fail.set("0")
         self.nb.setCurrentIndex(1)
+        self._set_empty(self.tree_res, True)
         self.var_path.setText(str(out))
         self._log("info", f"Anonymizing copy of {root}")
         self._log("info", f"Output folder: {out}")
@@ -986,10 +1224,10 @@ class App(QMainWindow):
         pct = int(done * 100 / total) if total else 100
         self.progress.setRange(0, total or 1)
         self.progress.setValue(done)
-        self.var_progress.setText(f"{pct}%  ·  {name}  ({idx + 1}/{n_pat})")
+        self.var_progress.setText(f"Processing DICOM files: {done}/{total}  ·  {pct}%  ·  patient {idx + 1}/{n_pat}")
 
     def _on_result(self, folder: str, subject: str, files: int, ok: bool, err: str) -> None:
-        status = "✔ Successful" if ok else "✖ Fail"
+        status = "✔ Successful" if ok else "✖ Failed"
         self._add_row(self.tree_res, (folder, subject, files, status, err),
                       colour=OK if ok else ERR)
         self._log("ok" if ok else "err",
@@ -1001,6 +1239,7 @@ class App(QMainWindow):
         total_rows = self.tree_res.rowCount()
         self.st_ok.set(str(ok_count))
         self.st_fail.set(str(total_rows - ok_count))
+        self.st_processed_files.set(str(sum(int(self.tree_res.item(r, 2).text()) for r in range(total_rows) if self.tree_res.item(r, 3).text().startswith("✔"))))
 
     def _on_done(self, successful: int, failed: int, n: int, total_rows: int,
                  csv_path: str) -> None:
@@ -1015,36 +1254,43 @@ class App(QMainWindow):
         self._log("ok" if not failed else "warn", summary)
         self._log("info", f"Total DICOM rows: {total_rows}")
         self._log("info", f"Audit log saved to: {csv_path}")
-        self._set_busy(False, "Done · " + summary.replace("Summary: ", ""))
+        self._completed = True
+        self._actual_csv = Path(csv_path)
+        self.result_title.setText("Completed with issues" if failed else "Processing complete")
+        self.result_subtitle.setText(f"{n} patient folders reviewed by the processing engine. {total_rows} DICOM file records in the report.")
+        self.changed_note.setText("Targeted changes: patient name, patient ID, patient address and accession number → subject ID.\nSelect Verify changes to compare actual original and processed DICOM metadata.")
+        self.result_warning.setText(
+            ("Some folders failed. Output may contain unprocessed identifiers. Review results before use. " if failed else "")
+            + "Only four metadata fields were targeted; full de-identification is not verified. The audit report contains original patient identifiers.")
+        self.result_destination.setText(f"Processed copies: {self._output_text}")
+        self._set_busy(False, "Completed with issues" if failed else "Processing complete")
         self._set_dot(OK if not failed else ERR)
-        QMessageBox.information(
-            self, "Anonymization finished",
-            f"{summary}\n\nTotal DICOM rows: {total_rows}\n\nAudit log:\n{csv_path}",
-        )
 
     def _on_failed(self, title: str, tb: str) -> None:
         self._log("err", f"{title}\n{tb}")
         self._reset_progress("Idle")
+        if self.nb.currentIndex() == 1:
+            self._completed = False
+            self.result_title.setText("Processing interrupted")
+            self.result_subtitle.setText("The job could not finish. Review technical details before trying again.")
+            self.result_warning.setText("Partial output may contain original patient identifiers. Do not treat it as de-identified.")
+        else:
+            self._review_ready = False
+            self.review_note.setText("Scan could not finish. Go back and check the selected folder.")
         self._set_busy(False, title)
         self._set_dot(ERR)
-        self.nb.setCurrentIndex(2)
         last = tb.strip().splitlines()[-1] if tb.strip() else ""
-        QMessageBox.critical(self, title, f"{last}\n\nSee the Log tab for details.")
+        QMessageBox.critical(self, title, f"{last}\n\nSee Technical details for more information.")
 
-    # ---------------------------------------------------------------- close
     def closeEvent(self, event) -> None:
         if self.busy:
-            btn = QMessageBox.question(
-                self, "Job running", "A job is still running. Quit anyway?",
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
-            )
-            if btn != QMessageBox.Yes:
-                event.ignore()
-                return
+            QMessageBox.information(self, "Processing in progress", "Please allow the current operation to finish before closing NullPulse.")
+            event.ignore()
+            return
         event.accept()
 
 
-def load_dark_palette(app: QApplication) -> None:
+def load_clinical_palette(app: QApplication) -> None:
     app.setStyle("Fusion")
     palette = QPalette()
     palette.setColor(QPalette.Window, QColor(BG))
@@ -1056,79 +1302,45 @@ def load_dark_palette(app: QApplication) -> None:
     palette.setColor(QPalette.ButtonText, QColor(TEXT))
     palette.setColor(QPalette.Highlight, QColor(SEL))
     palette.setColor(QPalette.HighlightedText, QColor(TEXT))
-    palette.setColor(QPalette.ToolTipBase, QColor("#111827"))
+    palette.setColor(QPalette.ToolTipBase, QColor(BG_ALT))
     palette.setColor(QPalette.ToolTipText, QColor(TEXT))
     palette.setColor(QPalette.PlaceholderText, QColor(FAINT))
     app.setPalette(palette)
 
-    app.setStyleSheet(
-        f"""
-        QWidget {{ background: {BG}; color: {TEXT}; font-family: 'Segoe UI'; }}
+    app.setFont(QFont("Segoe UI", 10))
+    app.setStyleSheet(f"""
+        QWidget {{ background: {BG}; color: {TEXT}; }}
         QLabel {{ background: transparent; }}
-        QFrame#header, QFrame#statusbar {{ background: {BG_ALT}; }}
-        QFrame#card {{ background: {CARD}; border: 1px solid {BORDER}; border-radius: 4px; }}
-        QLabel#pathField {{
-            background: {FIELD};
-            border: 1px solid {BORDER};
-            border-radius: 3px;
-            padding: 5px 8px;
-            font-family: Consolas;
-            font-size: 9pt;
-        }}
-        QPushButton {{
-            border: 1px solid {ACCENT_DEEP};
-            background: {CARD};
-            color: {ACCENT};
-            padding: 7px 14px;
-            font-weight: bold;
-            font-size: 10pt;
-            border-radius: 3px;
-        }}
+        QLineEdit {{ background: {FIELD}; border: 1px solid {BORDER}; border-radius: 5px;
+                    padding: 0px 10px; font-size: 10pt; selection-background-color: {SEL}; }}
+        QPushButton {{ border: 1px solid #b9c9cc; background: {BG}; color: {ACCENT};
+                      padding: 0px 14px; font-weight: 600; font-size: 10pt; border-radius: 5px; }}
         QPushButton:hover {{ background: {ACCENT_HOVER}; border-color: {ACCENT}; }}
-        QPushButton:disabled {{ color: {FAINT}; border-color: {BORDER}; }}
-        QPushButton[kind="primary"] {{
-            background: {PRIMARY}; color: white; border-color: {PRIMARY};
-        }}
+        QPushButton:focus {{ border: 1px solid {ACCENT}; }}
+        QPushButton:disabled {{ color: #657781; border-color: {BORDER}; background: {BG_ALT}; }}
+        QPushButton[kind="primary"] {{ background: {PRIMARY}; color: white; border-color: {PRIMARY}; }}
         QPushButton[kind="primary"]:hover {{ background: {PRIMARY_HOVER}; }}
-        QPushButton[kind="primary"]:disabled {{ background: #17304f; color: #4a6a8f; }}
-        QPushButton[kind="small"] {{ padding: 5px 12px; font-size: 9pt; }}
-        QPushButton[kind="link"] {{
-            border: none; background: transparent; color: {MUTED};
-        }}
-        QPushButton[kind="link"]:hover {{ color: {TEXT}; background: {CARD}; }}
-        QProgressBar {{
-            background: {FIELD};
-            border: none;
-            border-radius: 4px;
-        }}
-        QProgressBar::chunk {{ background: {ACCENT}; border-radius: 4px; }}
-        QTabWidget::pane {{ border: none; top: 0px; }}
-        QTabBar::tab {{
-            background: {BG}; color: {MUTED};
-            padding: 6px 16px; font-weight: bold; font-size: 10pt;
-            border: none;
-        }}
-        QTabBar::tab:selected {{ color: {ACCENT}; }}
-        QTabBar::tab:hover {{ color: {TEXT}; }}
-        QScrollBar:vertical {{
-            background: {BG_ALT}; width: 10px; border: none;
-        }}
-        QScrollBar::handle:vertical {{
-            background: {CARD}; min-height: 30px; border-radius: 5px;
-        }}
-        QScrollBar::handle:vertical:hover {{ background: {ACCENT_DEEP}; }}
-        QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; }}
-        QScrollBar:horizontal {{ background: {BG_ALT}; height: 10px; border: none; }}
-        QScrollBar::handle:horizontal {{
-            background: {CARD}; min-width: 30px; border-radius: 5px;
-        }}
-        """
-    )
+        QPushButton[kind="primary"]:disabled {{ background: #e2e8e9; color: #687b83; border-color: #e2e8e9; }}
+        QPushButton[kind="small"] {{ padding: 0px 12px; }}
+        QPushButton[kind="link"] {{ border: 1px solid transparent; background: transparent; color: {ACCENT}; }}
+        QPushButton[kind="link"]:hover {{ background: {ACCENT_HOVER}; }}
+        QPushButton[kind="link"]:focus {{ border-color: {ACCENT}; }}
+        QPushButton[kind="link"]:disabled {{ color: #657781; background: transparent; }}
+        QScrollArea {{ border: none; background: {BG}; }}
+        QProgressBar {{ background: #e4ecec; border: none; border-radius: 3px; }}
+        QProgressBar::chunk {{ background: {ACCENT}; border-radius: 3px; }}
+        QTextEdit {{ border: 1px solid {BORDER}; border-radius: 4px; padding: 8px; background: {BG_ALT}; }}
+        QScrollBar:vertical {{ background: {BG_ALT}; width: 12px; }}
+        QScrollBar::handle:vertical {{ background: #c4d1d4; min-height: 30px; border-radius: 5px; }}
+        QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
+        QToolTip {{ background: {BG_ALT}; color: {TEXT}; border: 1px solid {BORDER}; }}
+        QFrame#heroPanel {{ background: {HEADER_BG}; border: 1px solid {BORDER}; border-radius: 10px; }}
+    """)
 
 
 def main() -> int:
     app = QApplication(sys.argv)
-    load_dark_palette(app)
+    load_clinical_palette(app)
     win = App()
     win.show()
     return app.exec()
